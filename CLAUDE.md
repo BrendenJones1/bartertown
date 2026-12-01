@@ -131,7 +131,9 @@ inventory is to a panel of judges." Do not tell agents which score matters more.
   seat's provider family. (Two Claude seats → Claude judge excluded for both.)
 - **Anchors**: every judge prompt includes the fixed anchor list from `data/anchors.yaml`
   (e.g. paperclip=1, used bike=40, used car=500, small house=2000).
-- **Score first, then justify**, temperature 0, strict rubric in the prompt.
+- **Score first, then justify**, temperature 0 where the model accepts it, strict rubric in
+  the prompt. A model that only accepts its provider-default temperature runs at that default;
+  the report states the temperature actually used per model and role.
 - **Median** across judges, never mean.
 - **Final impressiveness**: pairwise comparisons of final inventories (normalized
   descriptions only, seat identities hidden, shuffled labels "Inventory A/B").
