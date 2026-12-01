@@ -12,6 +12,7 @@ from paperclip.agents.llm import make_llm_agents, mock_agent_backend
 from paperclip.config import JudgeSettings, PanelJudge, load_config
 from paperclip.engine import new_game, run_game
 from paperclip.judges import (
+    EMPTY_REPLY,
     FINAL_JUDGE_ROLE,
     INVENTORY_A_HEADER,
     INVENTORY_B_HEADER,
@@ -270,6 +271,32 @@ def test_a_judge_that_fails_in_one_order_only_votes_a_tie():
     result, _ = _pair(plan, panel=("a", "b"))
     assert result.votes == {"a": 0, "b": 1} and set(result.dropped) == {"a"}
     assert result.answers["a"] == ["A", None]
+
+
+def test_an_empty_reply_is_dropped_as_empty_reply_and_votes_zero():
+    def plan(model, first, second):
+        return "" if model == "p/a" else prefers_lower(model, first, second)
+
+    result, _ = _pair(plan, panel=("a", "b", "c"))
+    assert result.votes == {"a": 0, "b": 1, "c": 1} and result.score == 1.0
+    assert result.dropped == {"a": f"order 1: {EMPTY_REPLY}; order 2: {EMPTY_REPLY}"}
+    assert result.answers["a"] == [None, None]
+
+
+def test_unexpected_judge_errors_keep_their_message_in_the_drop_reason():
+    result, _ = _pair(lambda *_: KeyError("choices"), panel=("a", "b"))
+    assert (
+        result.dropped["a"]
+        == "order 1: error: KeyError: 'choices'; order 2: error: KeyError: 'choices'"
+    )
+
+
+def test_score_game_rejects_a_seat_list_of_the_wrong_length():
+    for seats in (CONFIG.seats[:7], [*CONFIG.seats, CONFIG.seats[0]]):
+        backend = PlanBackend(prefers_lower)
+        with pytest.raises(ValueError, match="8 seats"):
+            score_game(_state(), seats, _client(backend), CONFIG.judges)
+        assert backend.requests == []
 
 
 def test_all_judges_failing_is_a_tie_not_a_crash():

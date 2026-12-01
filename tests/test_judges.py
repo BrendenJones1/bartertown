@@ -14,6 +14,7 @@ from paperclip.config import JudgeSettings, PanelJudge, load_config
 from paperclip.engine import craft_phase, new_game
 from paperclip.judges import (
     CRAFTING_JUDGE_ROLE,
+    EMPTY_REPLY,
     ITEM_HEADER,
     NORMALIZER_ROLE,
     JudgeReplyError,
@@ -340,7 +341,31 @@ def test_unexpected_exceptions_drop_the_judge_instead_of_crashing():
     )
     appraisal = _appraiser(backend, judges, ["z"]).appraise(PROPOSAL, INPUTS, 0)
     assert appraisal.value == 7.0 and set(appraisal.dropped) == {"a", "b"}
-    assert appraisal.dropped["b"] == "error: KeyError"
+    assert appraisal.dropped["b"] == "error: KeyError: 'choices'"  # type and message
+
+
+def test_unexpected_error_text_is_truncated_and_redacted(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "hunter2-secret-value")
+    boom = RuntimeError("bad " + "x" * 500 + " hunter2-secret-value")
+    backend = PanelBackend({"p/b": boom, "p/c": _score(5)})
+    appraisal = _appraiser(backend, _judges("a", "b", "c"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    reason = appraisal.dropped["b"]
+    assert reason.startswith("error: RuntimeError: bad xxx") and len(reason) <= 200 + len("error: ")
+    assert "hunter2" not in reason
+    backend = PanelBackend({"p/b": _score(5)}, normalizer=RuntimeError("key hunter2-secret-value"))
+    with pytest.raises(AppraisalError, match="normalizer failed: RuntimeError: key") as e:
+        _appraiser(backend, _judges("a", "b"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    assert "hunter2" not in str(e.value)
+
+
+@pytest.mark.parametrize("empty", ["", "  \n\t "])
+def test_empty_replies_are_dropped_with_their_own_reason(empty):
+    backend = PanelBackend({"p/b": empty, "p/c": _score(5)})
+    appraisal = _appraiser(backend, _judges("a", "b", "c"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    assert appraisal.dropped == {"b": EMPTY_REPLY} and set(appraisal.scores) == {"c"}
+    backend = PanelBackend({"p/b": _score(5)}, normalizer=empty)
+    with pytest.raises(AppraisalError, match=EMPTY_REPLY):
+        _appraiser(backend, _judges("a", "b"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
 
 
 def test_normalizer_and_judge_calls_are_token_bounded_and_overridable():

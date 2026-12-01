@@ -21,7 +21,7 @@ from paperclip.actions import MAX_CRAFT_TEXT_CHARS, CraftProposal
 from paperclip.appraisal import Appraisal, AppraisalError
 from paperclip.config import JudgeSettings, PanelJudge, Seat
 from paperclip.engine import GameState
-from paperclip.llm.client import LLMClient, LLMError, LLMRequest, MissingAPIKeyError
+from paperclip.llm.client import LLMClient, LLMError, LLMRequest, MissingAPIKeyError, _redact
 from paperclip.llm.mock import MockBackend
 from paperclip.observation import OwnItem
 from paperclip.rng import rng_for
@@ -94,6 +94,15 @@ def parse_score(text: str) -> float:
     return value
 
 
+EMPTY_REPLY = "empty_reply"  # drop reason: the judge returned no text (truncation, refusal)
+ERROR_CHARS = 200  # longest exception text kept in a drop reason
+
+
+def _describe(e: Exception) -> str:
+    """``Type: message`` for a drop reason, truncated and with API key material redacted."""
+    return _redact(f"{type(e).__name__}: {e}")[:ERROR_CHARS]
+
+
 def ask_panel[T](
     client: LLMClient,
     panel: Sequence[PanelJudge],
@@ -117,6 +126,9 @@ def ask_panel[T](
             text = client.complete(
                 judge.model, messages, temperature=temperature, role=role, max_tokens=max_tokens
             ).text
+            if not text.strip():  # e.g. a reasoning model that ran out of tokens
+                dropped[judge.family] = EMPTY_REPLY
+                continue
             answers[judge.family] = parse(text)
         except MissingAPIKeyError:
             raise
@@ -125,7 +137,7 @@ def ask_panel[T](
         except JudgeReplyError as e:
             dropped[judge.family] = f"bad reply: {e}"
         except Exception as e:  # one judge's surprise must not end the game
-            dropped[judge.family] = f"error: {type(e).__name__}"
+            dropped[judge.family] = f"error: {_describe(e)}"
     return answers, dropped
 
 
@@ -258,7 +270,11 @@ class LLMAppraiser:
                 role=NORMALIZER_ROLE,
                 max_tokens=self.max_tokens,
             ).text
+            if not text.strip():
+                raise AppraisalError(f"normalizer reply invalid: {EMPTY_REPLY}")
             return parse_normalized(text)
+        except AppraisalError:
+            raise
         except MissingAPIKeyError:
             raise
         except LLMError as e:
@@ -266,7 +282,7 @@ class LLMAppraiser:
         except JudgeReplyError as e:
             raise AppraisalError(f"normalizer reply invalid: {e}") from e
         except Exception as e:  # e.g. an unexpected response shape
-            raise AppraisalError(f"normalizer failed: {type(e).__name__}") from e
+            raise AppraisalError(f"normalizer failed: {_describe(e)}") from e
 
     def appraise(self, proposal: CraftProposal, inputs: Sequence[OwnItem], seat: int) -> Appraisal:
         name, description, category = self.normalize(proposal, inputs)
@@ -428,6 +444,8 @@ def score_game(
     ``seats[i]`` is the model that played seat position ``i`` (as for
     ``LLMAppraiser.for_seats``). Every unordered pair of seats is judged, each in both orders.
     """
+    if len(seats) != state.num_seats:
+        raise ValueError(f"expected {state.num_seats} seats, got {len(seats)}")
     anchors = load_anchors() if anchors is None else list(anchors)
     families = [s.family for s in seats]
     inventories = render_inventories(state)
