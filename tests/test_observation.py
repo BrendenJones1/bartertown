@@ -20,7 +20,7 @@ ALLOWED_KEYS = {
     # Observation
     "seat", "turn", "total_turns", "phase", "trade_round", "trade_rounds_per_turn",
     "inventory", "preferences", "others", "news", "auction_results", "trade_ticker",
-    "history", "pending_offer",
+    "history", "pending_offer", "auction_lot",
     # items, news, inventories
     "id", "name", "category", "description", "headline", "items",
     # auction results, ticker, offers, history
