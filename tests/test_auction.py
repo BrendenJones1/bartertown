@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -139,6 +140,32 @@ def test_tie_is_broken_by_seeded_rng_and_is_reproducible():
         assert _auction(noisy, vals, seed=seed)[1].auction_results[0].winner == winner
         winners.add(winner)
     assert winners == {0, 1}
+
+
+def test_totals_equal_up_to_float_rounding_are_a_tie():
+    assert math.fsum([0.1, 0.2]) != 0.3  # the premise: exact == would see a difference
+    winners = set()
+    for seed in range(1, 31):
+        w = _world(seed)
+        a1, a2, b = w.inventories[0][0], w.inventories[0][1], w.inventories[1][0]
+        bids = {0: _bid(a1, a2), 1: _bid(b)}
+        vals = {a1: 0.1, a2: 0.2, b: 0.3}
+        _, state, _ = _auction(bids, vals, seed=seed)
+        winner = state.auction_results[0].winner
+        # Seeded like any other tie: reproducible, and independent of which total rounds higher.
+        assert _auction(bids, vals, seed=seed)[1].auction_results[0].winner == winner
+        winners.add(winner)
+        [event] = _auctions(state)
+        assert event["winner"] == winner and event["winning_total"] == pytest.approx(0.3)
+    assert winners == {0, 1}  # both seats win for some seed: not decided by rounding
+
+
+def test_totals_that_differ_beyond_tolerance_are_not_a_tie():
+    for seed in range(1, 11):
+        w = _world(seed)
+        a, b = w.inventories[0][0], w.inventories[1][0]
+        _, state, _ = _auction({0: _bid(a), 1: _bid(b)}, {a: 7.0, b: 7.0 * (1 + 1e-6)}, seed=seed)
+        assert state.auction_results[0].winner == 1
 
 
 def test_three_way_tie_only_picks_among_tied_seats():

@@ -132,7 +132,8 @@ def _auction_lot(state: GameState, agents: Sequence[Agent], index: int, lot: str
         return
     totals = {seat: math.fsum(state.values[i] for i in ids) for seat, ids in bids.items()}
     best = max(totals.values())
-    tied = sorted(seat for seat, total in totals.items() if total == best)
+    # Totals equal up to float rounding (10 * 1.3 vs 13) count as ties.
+    tied = sorted(s for s, total in totals.items() if math.isclose(total, best, rel_tol=1e-9))
     # A tie-break stream per (seed, turn, lot): independent of any other call history.
     rng = rng_for(state.world.seed, f"auction-tie:{state.turn}:{index}")
     winner = tied[0] if len(tied) == 1 else rng.choice(tied)
