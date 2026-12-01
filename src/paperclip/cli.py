@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from paperclip.config import Config, ConfigError, load_config
-from paperclip.report import LEADERBOARD_MD, ReportError, build_report
+from paperclip.report import HIGHLIGHTS_MD, LEADERBOARD_MD, RANK_CHART, ReportError, build_report
 from paperclip.tournament import (
     CALLS_LOG,
     GAMES_DIR,
@@ -157,8 +157,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(f"paperclip: warning: {warning}", file=sys.stderr)
     partial = " (partial)" if board.partial else ""
     print(
-        f"Wrote {run_dir / LEADERBOARD_MD} and leaderboard.csv from "
-        f"{board.games_finished}/{board.games_expected} games{partial}."
+        f"Wrote {run_dir / LEADERBOARD_MD}, leaderboard.csv, {RANK_CHART} and {HIGHLIGHTS_MD} "
+        f"from {board.games_finished}/{board.games_expected} games{partial}."
     )
     return 0
 
@@ -212,8 +212,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     rep = sub.add_parser(
         "report",
-        help="rebuild leaderboards from a run directory's game files",
-        description="Regenerate leaderboard.md and leaderboard.csv from RUN_DIR/games/*.json.",
+        help="rebuild leaderboards, rank chart and highlights from a run directory",
+        description="Regenerate leaderboard.md, leaderboard.csv, leaderboard_ranks.png and "
+        "highlights.md from RUN_DIR/games/*.json (no LLM calls, no network).",
     )
     rep.add_argument("run_dir", metavar="RUN_DIR", help="e.g. results/main-v1")
     rep.set_defaults(func=cmd_report)

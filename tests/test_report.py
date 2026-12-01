@@ -7,15 +7,19 @@ import json
 import pytest
 
 from paperclip.report import (
+    HIGHLIGHTS_MD,
     LEADERBOARD_CSV,
     LEADERBOARD_MD,
+    RANK_CHART,
     ReportError,
     aggregate,
     build_report,
     game_key,
+    load_games,
     ranks,
     render_csv,
     render_markdown,
+    write_rank_chart,
 )
 from paperclip.scoring import Outcome, bradley_terry
 
@@ -207,3 +211,76 @@ def test_only_the_games_the_manifest_expects_are_aggregated():
     (warning,) = board.warnings
     assert warning == "ignored 1 game file(s) not in this run's current config: 9_0"
     assert len(aggregate([G1, G2, stale]).warnings) == 0  # no manifest: everything counts
+
+
+def _write_run(tmp_path, games, manifest=MANIFEST):
+    run = tmp_path / "run"
+    (run / "games").mkdir(parents=True)
+    for g in games:
+        (run / "games" / f"{game_key(g)}.json").write_text(json.dumps(g))
+    if manifest:
+        (run / "manifest.json").write_text(json.dumps(manifest))
+    return run
+
+
+def test_a_copy_of_a_game_file_under_another_name_is_not_counted_twice(tmp_path):
+    run = _write_run(tmp_path, [G1, G2])
+    (run / "games" / "1_0 copy.json").write_text(json.dumps(G1))
+    (run / "games" / "9_9.json").write_text(json.dumps(G1))  # name disagrees with the content
+    games, warnings = load_games(run)
+    assert [game_key(g) for g in games] == ["1_0", "1_1"]
+    assert len(warnings) == 2 and all("does not match its seed/rotation" in w for w in warnings)
+    assert any("9_9.json" in w for w in warnings)
+    assert build_report(run).games_finished == 2
+
+
+def _with_fallbacks(game, seat_pos, fallbacks, calls=100):
+    game = json.loads(json.dumps(game))
+    game["health"]["seats"][seat_pos].update(llm_calls=calls, retries=0, fallbacks=fallbacks)
+    return game
+
+
+def test_leaderboard_footer_flags_models_whose_fallback_share_exceeds_20_percent():
+    ok = aggregate([_with_fallbacks(G1, 0, 20), G2], MANIFEST)  # exactly 20%: not flagged
+    assert ok.unreliable == [] and "Unreliable" not in render_markdown(ok)
+    bad = aggregate([_with_fallbacks(G1, 0, 21), G2], MANIFEST)
+    assert bad.unreliable == ["x"]
+    footer = render_markdown(bad).split("---")[-1]
+    assert "**Unreliable: x 21%" in footer and "formatting failures rather than play" in footer
+
+
+def test_report_writes_chart_and_highlights_for_a_single_partial_game(tmp_path):
+    run = _write_run(tmp_path, [G1])  # no events or items at all: every section is empty
+    board = build_report(run)
+    assert board.partial
+    png = (run / RANK_CHART).read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 5000
+    text = (run / HIGHLIGHTS_MD).read_text()
+    for heading in (
+        "## Biggest trade-ups",
+        "## Worst fleecings",
+        "## Auction steals",
+        "## From a paperclip to...",
+        "## Most over-hyped crafts",
+        "## Methodology and health",
+    ):
+        assert heading in text
+    assert "PARTIAL RESULTS: 1 of 4 games" in text and "Games finished: 1 of 4." in text
+    assert "0.5 pseudo-games" in text and "hidden base values" in text
+
+
+def test_rank_chart_gets_both_scores_best_first_and_the_mock_flag(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_draw(panels, path, **kw):
+        seen.update(panels=panels, kw=kw)
+
+    monkeypatch.setattr("paperclip.charts.draw_rank_chart", fake_draw)
+    board = aggregate([G1, G2], {**MANIFEST, "mock": True})
+    write_rank_chart(board, tmp_path / "c.png")
+    (sat, sat_stats), (imp, imp_stats) = seen["panels"]
+    assert (sat, imp) == ("Satisfaction", "Impressiveness")
+    assert [s.seat_id for s in sat_stats] == ["y", "z", "x"]  # mean ranks 1.25, 2.25, 2.5
+    assert sat_stats[0].mean == 1.25 and sat_stats[0].half_width is not None
+    assert [s.seat_id for s in imp_stats] == ["z", "x", "y"]
+    assert seen["kw"]["mock"] is True and seen["kw"]["games_finished"] == 2
