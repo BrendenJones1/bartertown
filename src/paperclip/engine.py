@@ -4,16 +4,18 @@ NO network, NO LLM imports. Agents are injected and only ever see ``Observation`
 built by ``paperclip.observation``. The only randomness is the seeded auction tie-break.
 
 A game is a ``GameState`` advanced by ``run_turn``; each turn runs the phase functions in
-CLAUDE.md §5 order. Implemented here: §5.1 news, §5.2 auction, §5.3 trading. Crafting (§5.4)
-and end-of-game scoring (§5.5) plug into the marked places.
+CLAUDE.md §5 order: §5.1 news, §5.2 auction, §5.3 trading, §5.4 crafting. Crafting values come
+from an injected ``Appraiser`` (judges); the engine applies the cap and mints the item.
+End-of-game scoring (§5.5) runs on the state ``run_game`` returns.
 """
 
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from paperclip.actions import DEFAULTS, ActionError, Offer, Phase, parse_action
+from paperclip.actions import DEFAULTS, ActionError, CraftProposal, Offer, Phase, parse_action
 from paperclip.agents.base import Agent
+from paperclip.appraisal import AppraisalError, Appraiser
 from paperclip.config import GameSettings
 from paperclip.observation import (
     AuctionResult,
@@ -26,10 +28,11 @@ from paperclip.observation import (
     build_observation,
     item_ref,
     lot_view,
+    own_item,
     visible_item_ref,
 )
 from paperclip.rng import rng_for
-from paperclip.world import Item, World
+from paperclip.world import CATEGORIES, Item, World
 
 ERROR_MESSAGE_CHARS = 300  # longest agent exception message kept in the event log
 
@@ -99,8 +102,8 @@ def news_phase(state: GameState) -> None:
 # --- §5.2 Auction ------------------------------------------------------------
 
 
-def bid_problem(state: GameState, seat: int, items: Sequence[str]) -> str | None:
-    """Why ``seat`` cannot bid ``items`` right now, or None if it can.
+def ownership_problem(state: GameState, seat: int, items: Sequence[str]) -> str | None:
+    """Why ``seat`` cannot bid or craft with ``items`` right now, or None if it can.
 
     Unknown ids and ids held by someone else (or in the reserve) get the same answer, so the
     feedback reveals nothing about items the seat cannot see.
@@ -147,7 +150,7 @@ def _auction_lot(state: GameState, agents: Sequence[Agent], index: int, lot: str
 def _collect_bid(state: GameState, agents: Sequence[Agent], seat: int, lot: str) -> list[str]:
     """``seat``'s bid on ``lot`` as item ids; empty for a pass or an invalid bid."""
     action = _act(state, agents, seat, Phase.AUCTION_BID, None, auction_lot=lot_view(state, lot))
-    problem = bid_problem(state, seat, action.items)
+    problem = ownership_problem(state, seat, action.items)
     if problem is not None:
         state.log("invalid_bid", seat=seat, lot=lot, items=list(action.items), reason=problem)
         text = f"Your bid on {state.items[lot].name!r} was invalid and treated as a pass: {problem}"
@@ -300,23 +303,120 @@ def _record(state: GameState, record: OfferRecord) -> None:
         state.history[record.to_seat].append(record)
 
 
+# --- §5.4 Crafting ----------------------------------------------------------
+
+CRAFT_FAILED_NOTICE = "Your craft could not be completed this turn; your items were kept."
+
+
+def craft_phase(state: GameState, agents: Sequence[Agent], appraiser: Appraiser) -> None:
+    """Every seat may craft once. All seats decide first, on the same public state; the
+    crafts then resolve in seat order (each touches only its own seat's items)."""
+    proposals = [_collect_craft(state, agents, seat) for seat in range(state.num_seats)]
+    for seat, proposal in enumerate(proposals):
+        if proposal is not None:
+            _craft(state, seat, proposal, appraiser)
+
+
+def _collect_craft(state: GameState, agents: Sequence[Agent], seat: int) -> CraftProposal | None:
+    proposal = _act(state, agents, seat, Phase.CRAFT, None).craft
+    if proposal is None:
+        return None
+    problem = ownership_problem(state, seat, proposal.items)
+    if problem is not None:
+        state.log("invalid_craft", seat=seat, items=list(proposal.items), reason=problem)
+        text = f"Your craft was invalid and treated as a pass: {problem}"
+        state.history[seat].append(Notice(turn=state.turn, text=text))
+        return None
+    return proposal
+
+
+def _craft(state: GameState, seat: int, proposal: CraftProposal, appraiser: Appraiser) -> None:
+    """Appraise, cap at ``craft_value_cap`` x the inputs' current values, destroy the inputs
+    and give ``seat`` the new item. A failed appraisal keeps the inputs and mints nothing."""
+    inputs = list(proposal.items)
+    try:
+        appraisal = appraiser.appraise(proposal, [own_item(state, i) for i in inputs], seat)
+        if appraisal.category not in CATEGORIES:
+            raise AppraisalError(f"unknown category {appraisal.category[:40]!r}")
+        if not (math.isfinite(appraisal.value) and appraisal.value > 0):
+            raise AppraisalError(f"value must be a positive number, got {appraisal.value!r}")
+    except AppraisalError as e:
+        state.log("craft_failed", seat=seat, items=inputs, reason=str(e)[:ERROR_MESSAGE_CHARS])
+        state.history[seat].append(Notice(turn=state.turn, text=CRAFT_FAILED_NOTICE))
+        return
+    input_value = math.fsum(state.values[i] for i in inputs)
+    cap = state.game.craft_value_cap * input_value
+    value = min(appraisal.value, cap)
+    item = Item(
+        id=f"crafted-t{state.turn}-s{seat}",  # unique: at most one craft per seat per turn
+        catalog_id=f"crafted-t{state.turn}-s{seat}",
+        name=appraisal.name,
+        category=appraisal.category,
+        base_value=value,
+        description=appraisal.description,
+        crafted=True,
+        crafted_by=seat,
+        lineage=tuple(inputs),
+    )
+    if item.id in state.items:
+        raise RuntimeError(f"item id {item.id!r} already exists")
+    for item_id in inputs:
+        state.inventories[seat].remove(item_id)  # destroyed: kept in ``items`` for lineage
+    state.items[item.id] = item
+    state.values[item.id] = value
+    state.inventories[seat].append(item.id)
+    state.log(
+        "craft",
+        seat=seat,
+        items=inputs,
+        item=item.id,
+        name=item.name,
+        category=item.category,
+        description=item.description,
+        panel_median=appraisal.value,
+        scores=dict(appraisal.scores),
+        dropped=dict(appraisal.dropped),
+        input_value=input_value,
+        cap=cap,
+        capped=appraisal.value > cap,
+        value=value,
+    )
+    names = ", ".join(state.items[i].name for i in inputs)
+    text = (
+        f"You crafted {item.name!r} (id {item.id!r}, category {item.category}) from {names}. "
+        f"Its description: {item.description}"
+    )
+    state.history[seat].append(Notice(turn=state.turn, text=text))
+
+
 # --- Turn loop ---------------------------------------------------------------
 
 
-def run_turn(state: GameState, agents: Sequence[Agent]) -> None:
+def run_turn(state: GameState, agents: Sequence[Agent], appraiser: Appraiser | None = None) -> None:
+    """One turn. Without an ``appraiser`` the crafting phase is skipped entirely."""
     state.turn += 1
     state.log("turn_start")
     news_phase(state)
     auction_phase(state, agents)
     trade_phase(state, agents)
-    # §5.4 crafting phase goes here.
+    if appraiser is not None:
+        craft_phase(state, agents, appraiser)
 
 
-def run_game(world: World, game: GameSettings, agents: Sequence[Agent]) -> GameState:
-    """Play a full game. §5.5 end-of-game scoring runs on the returned state."""
+def run_game(
+    world: World,
+    game: GameSettings,
+    agents: Sequence[Agent],
+    appraiser: Appraiser | None = None,
+) -> GameState:
+    """Play a full game. §5.5 end-of-game scoring runs on the returned state.
+
+    ``appraiser`` values crafts (``paperclip.judges.LLMAppraiser`` in real runs); without
+    one, no seat is asked to craft.
+    """
     if len(agents) != len(world.inventories):
         raise ValueError(f"need {len(world.inventories)} agents, got {len(agents)}")
     state = new_game(world, game)
     while state.turn < game.turns:
-        run_turn(state, agents)
+        run_turn(state, agents, appraiser)
     return state

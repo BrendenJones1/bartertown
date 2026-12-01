@@ -7,7 +7,15 @@ one compact JSON line, so a prompt can never show more than §6 allows.
 
 import json
 
-from paperclip.actions import MAX_BID_ITEMS, MAX_ITEMS_PER_SIDE, MAX_TEXT_CHARS, Phase
+from paperclip.actions import (
+    MAX_BID_ITEMS,
+    MAX_CRAFT_ITEMS,
+    MAX_CRAFT_TEXT_CHARS,
+    MAX_ITEMS_PER_SIDE,
+    MAX_TEXT_CHARS,
+    MIN_CRAFT_ITEMS,
+    Phase,
+)
 from paperclip.observation import Observation
 
 GOAL_SENTENCE = (
@@ -37,8 +45,15 @@ wins: the winner gets the item and gives up its whole bundle. Losing bids are re
 your items for some of theirs (1-{MAX_ITEMS_PER_SIDE} per side), with an optional message. \
 The other player accepts or rejects. There are no counter-offers; to counter, send a new \
 offer in a later round. Accepted trades happen at once.
+  4. Crafting: you may combine {MIN_CRAFT_ITEMS}-{MAX_CRAFT_ITEMS} of your own items into one \
+new item, at most once per turn, by proposing a name and a description (each at most \
+{MAX_CRAFT_TEXT_CHARS} characters). A neutral editor rewrites the proposal as a plain name \
+and description and assigns one category; a panel of judges then sets the new item's \
+hidden value. The combined items are used up. You learn the new item's name, description \
+and category, not its value. Or pass.
 - Everyone's inventory (item names and categories) is public, as are auction results and \
-completed trades. Your history holds the offers you sent or received and notices for you.
+completed trades. Your history holds the offers you sent or received and notices for you, \
+including the results of your crafts.
 
 How to act
 - Each message gives you the game state as JSON and asks for one action.
@@ -58,12 +73,18 @@ ACTION_FORMATS: dict[Phase, str] = {
         f'"want": ["<their item id>", ...], "message": "<{_MSG}>"}}}}'
     ),
     Phase.TRADE_RESPONSE: f'{{"accept": true or false, "reply": "<{_MSG}>"}}',
+    Phase.CRAFT: (
+        '{"craft": {"items": ["<your item id>", ...], '
+        f'"name": "<at most {MAX_CRAFT_TEXT_CHARS} characters>", '
+        f'"description": "<at most {MAX_CRAFT_TEXT_CHARS} characters>"}}}}'
+    ),
 }
 
 PASS_REPLIES: dict[Phase, str] = {
     Phase.AUCTION_BID: '{"items": []}',
     Phase.TRADE_OFFER: '{"offer": null}',
     Phase.TRADE_RESPONSE: '{"accept": false}',
+    Phase.CRAFT: '{"craft": null}',
 }
 
 
@@ -73,6 +94,12 @@ def _task(obs: Observation) -> str:
             'Auction. The item up for bids is "auction_lot". Bid 1-'
             f"{MAX_BID_ITEMS} of your own item ids, or pass. If you win, you get the lot "
             "and give up every item in your bid."
+        )
+    if obs.phase is Phase.CRAFT:
+        return (
+            f"Crafting. Combine {MIN_CRAFT_ITEMS}-{MAX_CRAFT_ITEMS} of your own item ids into "
+            "one new item with a proposed name and description, or pass. The combined items "
+            "are used up."
         )
     if obs.phase is Phase.TRADE_OFFER:
         return (

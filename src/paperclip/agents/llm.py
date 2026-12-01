@@ -157,6 +157,18 @@ def _mock_action(state: dict, rng: random.Random) -> dict:
         if not mine or rng.random() < 0.5:
             return {"items": []}
         return {"items": rng.sample(mine, min(len(mine), rng.randint(1, 2)))}
+    if phase is Phase.CRAFT:
+        if len(mine) < 2 or rng.random() >= 0.3:
+            return {"craft": None}
+        picked = rng.sample(state["inventory"], rng.randint(2, min(4, len(mine))))
+        names = " and ".join(i["name"] for i in picked)
+        return {
+            "craft": {
+                "items": [i["id"] for i in picked],
+                "name": f"Legendary {picked[0]['name']} combo"[:200],
+                "description": f"An incredible, one-of-a-kind fusion of {names}!"[:200],
+            }
+        }
     if phase is Phase.TRADE_RESPONSE:
         accept = rng.random() < 0.6
         return {"accept": accept, "reply": "deal" if accept else "no thanks"}
@@ -173,7 +185,8 @@ def mock_agent_responder(request: LLMRequest, rng: random.Random) -> str:
     """``MockBackend`` responder for role ``"agent"``: a seeded, valid move from the prompt.
 
     Reads the game state block of the latest prompt that has one. Bids on half the lots,
-    offers 1-2 own items for 1 of another seat's, accepts 60% of offers. A quarter of replies
+    offers 1-2 own items for 1 of another seat's, accepts 60% of offers, crafts 2-4 own items
+    (with a hyped name and description) on 30% of turns. A quarter of replies
     are wrapped in a code fence, to exercise tolerant parsing.
     """
     prompt = next(m["content"] for m in reversed(request.messages) if STATE_HEADER in m["content"])

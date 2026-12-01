@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from paperclip.actions import Phase
 from paperclip.agents.scripted import RandomTrader
+from paperclip.appraisal import FixedAppraiser
 from paperclip.config import load_config
 from paperclip.engine import auction_phase, new_game, run_game
 from paperclip.observation import build_observation, lot_view
@@ -42,10 +43,10 @@ class Recorder:
         return self.inner.act(observation, phase)
 
 
-def _play(game=GAME):
+def _play(game=GAME, appraiser=None):
     world = generate_world(SEED, game, N)
     agents = [Recorder(RandomTrader(SEED, i)) for i in range(N)]
-    state = run_game(world, game, agents)
+    state = run_game(world, game, agents, appraiser)
     return world, state, agents
 
 
@@ -63,7 +64,9 @@ def _walk(node, path=()):
 
 
 def test_observations_contain_no_values_or_foreign_preferences():
-    world, state, agents = _play()
+    world, state, agents = _play(appraiser=FixedAppraiser(4321.5))
+    assert any(e["type"] == "craft" for e in state.events)
+    assert {p for a in agents for _, p in a.seen} == set(Phase)
     for seat, agent in enumerate(agents):
         assert agent.seen
         for obs, phase in agent.seen:
@@ -218,9 +221,9 @@ def test_mutating_an_observation_never_changes_game_state():
 
 def test_agents_that_vandalise_observations_do_not_change_the_game():
     world = generate_world(SEED, GAME, N)
-    plain = run_game(world, GAME, [RandomTrader(SEED, i) for i in range(N)])
+    plain = run_game(world, GAME, [RandomTrader(SEED, i) for i in range(N)], FixedAppraiser())
     vandals = [Mutator(RandomTrader(SEED, i)) for i in range(N)]
-    played = run_game(world, GAME, vandals)
+    played = run_game(world, GAME, vandals, FixedAppraiser())
     assert sum(v.hits for v in vandals) > 1000  # not vacuous
     assert played.events == plain.events
     assert played.inventories == plain.inventories
