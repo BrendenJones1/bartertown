@@ -7,14 +7,16 @@ quoting the validation error; a second failure, or a provider error, is a pass.
 
 import itertools
 import json
+import random
 import re
 from collections import Counter
 from collections.abc import Iterator, Sequence
 
 from paperclip.actions import DEFAULTS, ActionError, Phase, parse_action
-from paperclip.agents.prompts import build_messages, retry_prompt
+from paperclip.agents.prompts import STATE_HEADER, build_messages, parse_state, retry_prompt
 from paperclip.config import Seat
-from paperclip.llm.client import LLMClient, LLMError
+from paperclip.llm.client import LLMClient, LLMError, LLMRequest
+from paperclip.llm.mock import MockBackend
 from paperclip.observation import Observation
 
 AGENT_ROLE = "agent"
@@ -109,6 +111,44 @@ class LLMAgent:
                 ]
         self.stats["fallbacks"] += 1
         return DEFAULTS[phase]
+
+
+def _mock_action(state: dict, rng: random.Random) -> dict:
+    mine = [i["id"] for i in state["inventory"]]
+    phase = Phase(state["phase"])
+    if phase is Phase.AUCTION_BID:
+        if not mine or rng.random() < 0.5:
+            return {"items": []}
+        return {"items": rng.sample(mine, min(len(mine), rng.randint(1, 2)))}
+    if phase is Phase.TRADE_RESPONSE:
+        accept = rng.random() < 0.6
+        return {"accept": accept, "reply": "deal" if accept else "no thanks"}
+    targets = [o for o in state["others"] if o["items"]]
+    if not mine or not targets or rng.random() < 0.25:
+        return {"offer": None}
+    target = rng.choice(targets)
+    give = rng.sample(mine, min(len(mine), rng.randint(1, 2)))
+    want = rng.sample([i["id"] for i in target["items"]], 1)
+    return {"offer": {"to": target["seat"], "give": give, "want": want, "message": "Swap?"}}
+
+
+def mock_agent_responder(request: LLMRequest, rng: random.Random) -> str:
+    """``MockBackend`` responder for role ``"agent"``: a seeded, valid move from the prompt.
+
+    Reads the game state block of the latest prompt that has one. Bids on half the lots,
+    offers 1-2 own items for 1 of another seat's, accepts 60% of offers. A quarter of replies
+    are wrapped in a code fence, to exercise tolerant parsing.
+    """
+    prompt = next(m["content"] for m in reversed(request.messages) if STATE_HEADER in m["content"])
+    text = json.dumps(_mock_action(parse_state(prompt), rng))
+    return f"```json\n{text}\n```" if rng.random() < 0.25 else text
+
+
+def mock_agent_backend(seed: int = 0) -> MockBackend:
+    """A ``MockBackend`` whose agents play ``mock_agent_responder`` (for smoke runs)."""
+    backend = MockBackend(seed=seed)
+    backend.register(AGENT_ROLE, mock_agent_responder)
+    return backend
 
 
 def make_llm_agents(
