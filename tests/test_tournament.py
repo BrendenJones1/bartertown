@@ -1,0 +1,314 @@
+"""Tournament runner (CLAUDE.md §2): rotations, resume, outputs, fail-fast, concurrency.
+
+Every game here runs on the mock provider: no network, no API keys.
+"""
+
+import json
+import math
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from paperclip import tournament
+from paperclip.config import load_config
+from paperclip.llm.client import LLMError
+from paperclip.report import LEADERBOARD_CSV, LEADERBOARD_MD, build_report
+from paperclip.tournament import (
+    CALLS_LOG,
+    GAMES_DIR,
+    MANIFEST,
+    SCHEMA_VERSION,
+    GameSpec,
+    TournamentError,
+    game_specs,
+    mock_backend_for,
+    preflight_keys,
+    run_tournament,
+    smoke_config,
+    write_json_atomic,
+)
+from paperclip.world import rotate_seats
+
+ROOT = Path(__file__).resolve().parents[1]
+FULL = load_config(ROOT / "config" / "tournament.yaml")
+
+
+def _config(*, seeds=(1,), rotate=False, turns=2):
+    base = smoke_config()
+    return base.model_copy(
+        update={
+            "tournament": base.tournament.model_copy(
+                update={"seeds": list(seeds), "rotate_seats": rotate}
+            ),
+            "game": base.game.model_copy(update={"turns": turns}),
+        }
+    )
+
+
+def _run(config, out, *, factory=mock_backend_for, jobs=1, **kw):
+    lines: list[str] = []
+    summary = run_tournament(
+        config, out, jobs=jobs, backend_factory=factory, progress=lines.append, **kw
+    )
+    return summary, lines
+
+
+def _games(run_dir: Path) -> dict[str, dict]:
+    return {p.stem: json.loads(p.read_text()) for p in sorted((run_dir / GAMES_DIR).glob("*"))}
+
+
+def _stable(game: dict) -> dict:
+    return {k: v for k, v in game.items() if k != "volatile"}
+
+
+class Counting:
+    """Wraps a backend and counts requests (shared by every game it is handed to)."""
+
+    def __init__(self):
+        self.requests = []
+
+    def factory(self, spec):
+        inner = mock_backend_for(spec)
+        counting = self
+
+        class _Backend:
+            def complete(self, request):
+                counting.requests.append(request)
+                return inner.complete(request)
+
+        return _Backend()
+
+
+def _failing(model):
+    """A factory whose backend fails every call to ``model`` (non-transient: no retries)."""
+
+    def factory(spec):
+        inner = mock_backend_for(spec)
+
+        class _Backend:
+            def complete(self, request):
+                if request.model == model:
+                    raise LLMError("401 unknown model")
+                return inner.complete(request)
+
+        return _Backend()
+
+    return factory
+
+
+# --- rotations -------------------------------------------------------------------
+
+
+def test_full_config_has_24_games_and_every_model_plays_every_seat_once_per_seed():
+    specs = game_specs(FULL)
+    assert len(specs) == 24 and len({s.key for s in specs}) == 24
+    for seed in FULL.tournament.seeds:
+        rotations = [s.rotation for s in specs if s.seed == seed]
+        assert rotations == list(range(8))
+        positions = {s.id: set() for s in FULL.seats}
+        for k in rotations:
+            for pos, seat in enumerate(rotate_seats(FULL.seats, k)):
+                positions[seat.id].add(pos)
+        assert all(p == set(range(8)) for p in positions.values())
+
+
+def test_rotate_seats_false_plays_each_seed_once():
+    assert game_specs(_config(seeds=(5, 6, 7))) == [GameSpec(5, 0), GameSpec(6, 0), GameSpec(7, 0)]
+    assert GameSpec(101, 3).key == "101_3"
+
+
+# --- outputs ---------------------------------------------------------------------
+
+
+def test_run_writes_games_calls_log_manifest_and_leaderboards(tmp_path):
+    config = _config(seeds=(1, 2))
+    summary, lines = _run(config, tmp_path, jobs=2)
+    run_dir = tmp_path / "smoke"
+    assert summary.ok and summary.run_dir == run_dir
+    assert sorted(summary.played) == ["1_0", "2_0"] and summary.skipped == []
+    assert any("finished in" in line for line in lines)
+
+    games = _games(run_dir)
+    assert sorted(games) == ["1_0", "2_0"]  # nothing else (no temp files) in games/
+    for key, game in games.items():
+        assert f"{game['seed']}_{game['rotation']}" == key
+        assert game["schema_version"] == SCHEMA_VERSION and game["turns"] == 2
+        assert [s["id"] for s in game["seats"]] == [s.id for s in config.seats]
+        assert set(game["volatile"]) == {"finished_at", "elapsed_s"}
+        assert len(game["scores"]["pairs"]) == 28 and game["events"]
+
+    calls = [json.loads(line) for line in (run_dir / CALLS_LOG).read_text().splitlines()]
+    assert calls and all(c["ok"] for c in calls)
+    per_game = sum(s["llm_calls"] for g in games.values() for s in g["health"]["seats"]) + sum(
+        h["calls"] for g in games.values() for h in g["health"]["judges"].values()
+    )
+    assert len(calls) == per_game  # every call of every game is logged exactly once
+
+    manifest = json.loads((run_dir / MANIFEST).read_text())
+    assert manifest["games"] == ["1_0", "2_0"] and manifest["run_id"] == "smoke"
+    assert (run_dir / LEADERBOARD_MD).read_text().startswith("# Leaderboard: smoke")
+    csv_rows = (run_dir / LEADERBOARD_CSV).read_text().splitlines()
+    assert len(csv_rows) == 9 and csv_rows[0].startswith("seat_id,")
+
+
+def test_game_record_is_self_consistent(tmp_path):
+    _run(_config(turns=4), tmp_path)
+    (game,) = _games(tmp_path / "smoke").values()
+    items, prefs = game["items"], game["preferences"]
+    for seat, inventory in enumerate(game["final_inventories"]):
+        assert all(items[i["id"]]["holder"] == seat for i in inventory)
+        assert all(i["value"] == items[i["id"]]["value"] for i in inventory)
+        expected = math.fsum(i["value"] * prefs[seat][i["category"]] for i in inventory)
+        assert game["scores"]["satisfaction"][seat] == pytest.approx(expected)
+    crafts = [e for e in game["events"] if e["type"] == "craft"]
+    assert crafts and game["counts"]["crafts"] == len(crafts)
+    for craft in crafts:
+        item = items[craft["item"]]
+        assert item["crafted"] and item["crafted_by"] == craft["seat"]
+        assert item["lineage"] == craft["items"]
+        assert all(items[i]["holder"] is None for i in craft["items"])  # destroyed
+    assert game["counts"]["trades"] == sum(
+        e["type"] == "offer" and e["outcome"] == "accepted" for e in game["events"]
+    )
+    for h in game["health"]["seats"]:
+        assert h["llm_calls"] > 0 and h["llm_failed"] == 0 and h["agent_error"] == 0
+
+
+def test_jobs_do_not_change_results(tmp_path):
+    config = _config(seeds=(3,), rotate=True)
+    _run(config, tmp_path / "seq", jobs=1)
+    _run(config, tmp_path / "par", jobs=4)
+    seq, par = _games(tmp_path / "seq" / "smoke"), _games(tmp_path / "par" / "smoke")
+    assert len(seq) == 8 and seq.keys() == par.keys()
+    assert all(_stable(seq[k]) == _stable(par[k]) for k in seq)
+    logs = [(tmp_path / d / "smoke" / CALLS_LOG).read_text().splitlines() for d in ("seq", "par")]
+    assert len(logs[0]) == len(logs[1])
+    assert Counter(json.loads(x)["model"] for x in logs[0]) == Counter(
+        json.loads(x)["model"] for x in logs[1]
+    )
+    # The leaderboard a run writes is exactly what `report` rebuilds from the game files.
+    run_dir = tmp_path / "par" / "smoke"
+    before = [(run_dir / f).read_text() for f in (LEADERBOARD_MD, LEADERBOARD_CSV)]
+    build_report(run_dir)
+    assert [(run_dir / f).read_text() for f in (LEADERBOARD_MD, LEADERBOARD_CSV)] == before
+    assert before[0] == (tmp_path / "seq" / "smoke" / LEADERBOARD_MD).read_text()
+
+
+# --- resume ----------------------------------------------------------------------
+
+
+def test_rerun_skips_finished_games_without_any_llm_call(tmp_path):
+    config = _config(seeds=(1, 2))
+    _run(config, tmp_path)
+    run_dir = tmp_path / "smoke"
+    first = _games(run_dir)
+    log_lines = len((run_dir / CALLS_LOG).read_text().splitlines())
+
+    counting = Counting()
+    summary, lines = _run(config, tmp_path, factory=counting.factory)
+    assert summary.ok and summary.played == [] and summary.skipped == ["1_0", "2_0"]
+    assert counting.requests == []
+    assert not any("started" in line for line in lines)
+    assert _games(run_dir) == first  # untouched, volatile fields included
+    assert len((run_dir / CALLS_LOG).read_text().splitlines()) == log_lines
+
+
+def test_leftover_temp_and_unreadable_files_are_not_finished_games(tmp_path):
+    config = _config(seeds=(1, 2, 3))
+    _run(config, tmp_path)
+    games_dir = tmp_path / "smoke" / GAMES_DIR
+    original = _games(tmp_path / "smoke")
+    # An interrupted write leaves only a hidden temp file; a truncated file is unreadable.
+    (games_dir / "1_0.json").rename(games_dir / ".1_0.json.abc123.tmp")
+    (games_dir / "2_0.json").write_text('{"schema_version": 1, "seed": 2, "rot')
+
+    counting = Counting()
+    summary, lines = _run(config, tmp_path, factory=counting.factory)
+    assert sorted(summary.played) == ["1_0", "2_0"] and summary.skipped == ["3_0"]
+    assert any("2_0.json is unreadable" in line for line in lines)
+    assert counting.requests
+    replayed = _games(tmp_path / "smoke")
+    assert _stable(replayed["1_0"]) == _stable(original["1_0"])
+    assert _stable(replayed["2_0"]) == _stable(original["2_0"])
+
+
+def test_game_files_from_another_config_are_never_mixed_in(tmp_path):
+    _run(_config(turns=2), tmp_path)
+    counting = Counting()
+    with pytest.raises(TournamentError, match="different config"):
+        _run(_config(turns=3), tmp_path, factory=counting.factory)
+    assert counting.requests == []
+
+
+def test_write_json_atomic_leaves_no_temp_file_on_failure(tmp_path):
+    path = tmp_path / "games" / "1_0.json"
+    with pytest.raises(TypeError):
+        write_json_atomic(path, {"bad": object()})
+    assert list(path.parent.iterdir()) == []
+    write_json_atomic(path, {"ok": 1})
+    assert json.loads(path.read_text()) == {"ok": 1}
+    assert [p.name for p in path.parent.iterdir()] == ["1_0.json"]
+
+
+# --- fail fast ---------------------------------------------------------------------
+
+
+def test_preflight_names_every_missing_key_var_and_plays_nothing(tmp_path):
+    env = {"OPENAI_API_KEY": "sk-present-value", "XAI_API_KEY": "xai-present-value"}
+    with pytest.raises(TournamentError) as info:
+        run_tournament(FULL, tmp_path, environ=env, progress=lambda m: None)
+    msg = str(info.value)
+    for var in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"):
+        assert var in msg
+    assert "OPENAI_API_KEY" not in msg and "present-value" not in msg
+    assert "anthropic/claude-opus-5-5" in msg
+    assert not any(tmp_path.iterdir())  # no run directory, no games, no calls
+    full_env = {var: "k" for var in tournament.API_KEY_ENV_VARS.values()}
+    preflight_keys(FULL, full_env)  # all present: no error
+
+
+def test_seat_whose_every_call_fails_stops_the_run_and_saves_nothing(tmp_path):
+    config = _config(seeds=(1,), rotate=True)
+    summary, lines = _run(config, tmp_path, factory=_failing("mock/agent-3"))
+    assert not summary.ok and summary.played == []
+    (failure,) = summary.failures
+    assert "mock-3" in failure and "mock/agent-3" in failure and "all" in failure
+    assert sum("started" in line for line in lines) == 1  # no further game was started
+    assert _games(tmp_path / "smoke") == {}
+    board = (tmp_path / "smoke" / LEADERBOARD_MD).read_text()
+    assert "PARTIAL RESULTS: 0 of 8 games" in board
+
+
+def test_judge_model_whose_every_call_fails_stops_the_run(tmp_path):
+    summary, _ = _run(_config(), tmp_path, factory=_failing("mock/judge-fam-b"))
+    (failure,) = summary.failures
+    assert "judge model mock/judge-fam-b" in failure
+    assert _games(tmp_path / "smoke") == {}
+
+
+def test_crash_inside_a_game_stops_scheduling_and_keeps_finished_games(tmp_path, monkeypatch):
+    real = tournament.run_game
+
+    def run_game(world, *args, **kw):
+        if world.seed == 2:
+            raise ValueError("engine bug")
+        return real(world, *args, **kw)
+
+    monkeypatch.setattr(tournament, "run_game", run_game)
+    summary, lines = _run(_config(seeds=(1, 2, 3)), tmp_path)
+    assert summary.played == ["1_0"]
+    (failure,) = summary.failures
+    assert failure.startswith("game 2_0 crashed: ValueError: engine bug")
+    assert sorted(_games(tmp_path / "smoke")) == ["1_0"]
+    assert not any("seed 3" in line for line in lines)
+    assert "1 of 3 games" in (tmp_path / "smoke" / LEADERBOARD_MD).read_text()
+
+    monkeypatch.setattr(tournament, "run_game", real)
+    summary, _ = _run(_config(seeds=(1, 2, 3)), tmp_path)  # resume after the fix
+    assert summary.ok and summary.skipped == ["1_0"] and summary.played == ["2_0", "3_0"]
+
+
+def test_jobs_must_be_positive(tmp_path):
+    with pytest.raises(ValueError, match="jobs"):
+        _run(_config(), tmp_path, jobs=0)

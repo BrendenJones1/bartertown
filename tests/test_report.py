@@ -1,0 +1,171 @@
+"""Leaderboard aggregation from per-game JSON (CLAUDE.md §1, §2), on hand-built records."""
+
+import csv
+import io
+import json
+
+import pytest
+
+from paperclip.report import (
+    LEADERBOARD_CSV,
+    LEADERBOARD_MD,
+    ReportError,
+    aggregate,
+    build_report,
+    ranks,
+    render_csv,
+    render_markdown,
+)
+from paperclip.scoring import Outcome, bradley_terry
+
+INFO = {"x": ("fx", "p/x"), "y": ("fy", "p/y"), "z": ("fz", "p/z")}
+
+
+def _game(seed, rotation, ids, satisfaction, win_rate, pairs, *, llm_errors=0, agent_errors=0):
+    """A minimal game record: ``ids[pos]`` played seat position ``pos``; pairs are
+    (a_pos, b_pos, a_score)."""
+    return {
+        "schema_version": 1,
+        "seed": seed,
+        "rotation": rotation,
+        "seats": [
+            {"seat": p, "id": i, "family": INFO[i][0], "model": INFO[i][1]}
+            for p, i in enumerate(ids)
+        ],
+        "scores": {
+            "satisfaction": satisfaction,
+            "win_rate": win_rate,
+            "bradley_terry": [1.0] * len(ids),
+            "pairs": [{"a": a, "b": b, "score": s, "dropped": {}} for a, b, s in pairs],
+        },
+        "health": {
+            "seats": [
+                {
+                    "seat": p,
+                    "id": i,
+                    "llm_errors": llm_errors if p == 0 else 0,
+                    "agent_error": agent_errors if p == 0 else 0,
+                    "fallbacks": 0,
+                    "llm_failed": 0,
+                }
+                for p, i in enumerate(ids)
+            ],
+            "dropped_judge_votes": 1,
+        },
+    }
+
+
+# Game 1: x, y, z at positions 0, 1, 2. x beats y, x beats z, y ties z.
+G1 = _game(1, 0, ["x", "y", "z"], [10.0, 30.0, 30.0], [1.0, 0.25, 0.25],
+           [(0, 1, 1.0), (0, 2, 1.0), (1, 2, 0.5)])  # fmt: skip
+# Game 2: rotated, z, x, y at positions 0, 1, 2. z beats x, y beats x, z beats y.
+G2 = _game(1, 1, ["z", "x", "y"], [5.0, 20.0, 50.0], [1.0, 0.0, 0.5],
+           [(0, 1, 1.0), (1, 2, 0.0), (0, 2, 1.0)], llm_errors=2, agent_errors=1)  # fmt: skip
+MANIFEST = {
+    "run_id": "t",
+    "seats": [{"id": i, "family": f, "model": m} for i, (f, m) in INFO.items()],
+    "games": ["1_0", "1_1", "2_0", "2_1"],
+}
+
+
+def _row(board, seat_id):
+    return next(r for r in board.rows if r.seat_id == seat_id)
+
+
+def test_ranks_highest_first_and_ties_share_the_mean_place():
+    assert ranks([10.0, 30.0, 30.0]) == [3.0, 1.5, 1.5]
+    assert ranks([5.0, 20.0, 50.0]) == [3.0, 2.0, 1.0]
+    assert ranks([1.0, 1.0, 1.0, 0.0]) == [2.0, 2.0, 2.0, 4.0]
+    assert ranks([]) == []
+
+
+def test_aggregate_means_ranks_and_pooled_impressiveness_per_seat_id():
+    board = aggregate([G1, G2], MANIFEST)
+    x, y, z = (_row(board, i) for i in "xyz")
+    assert (x.games, y.games, z.games) == (2, 2, 2)
+    # Satisfaction: x 10 then 20; y 30 then 50; z 30 then 5.
+    assert (x.mean_satisfaction, y.mean_satisfaction, z.mean_satisfaction) == (15.0, 40.0, 17.5)
+    assert x.mean_satisfaction_rank == (3 + 2) / 2
+    assert y.mean_satisfaction_rank == (1.5 + 1) / 2
+    assert z.mean_satisfaction_rank == (1.5 + 3) / 2
+    # Pooled outcomes. x: beat y, beat z, lost to z, lost to y -> 2/4.
+    # y: lost to x, tied z, beat x, lost to z -> 1.5/4. z: lost, tied, won, won -> 2.5/4.
+    assert x.win_rate == 0.5 and y.win_rate == 0.375 and z.win_rate == 0.625
+    pooled = [
+        Outcome("x", "y", 1.0),
+        Outcome("x", "z", 1.0),
+        Outcome("y", "z", 0.5),
+        Outcome("z", "x", 1.0),
+        Outcome("x", "y", 0.0),
+        Outcome("z", "y", 1.0),
+    ]
+    expected_bt = bradley_terry(pooled, ["x", "y", "z"])
+    for r in (x, y, z):
+        assert r.bradley_terry == pytest.approx(expected_bt[r.seat_id])
+    # Per-game impressiveness (win-rate) rank: G1 x1, y2.5, z2.5; G2 z1, x3, y2.
+    assert (x.mean_impressiveness_rank, y.mean_impressiveness_rank) == (2.0, 2.25)
+    assert z.mean_impressiveness_rank == 1.75
+    # Health is summed per seat id across games.
+    assert (x.llm_errors, x.agent_errors, z.llm_errors, z.agent_errors) == (0, 0, 2, 1)
+    assert board.agent_errors == 1 and board.llm_errors == 2 and board.dropped_judge_votes == 2
+    assert board.seats_with_failures == ["z"]
+
+
+def test_partial_run_is_labelled_and_boards_are_sorted_by_primary_metric():
+    board = aggregate([G1, G2], MANIFEST)
+    assert board.partial and (board.games_finished, board.games_expected) == (2, 4)
+    md = render_markdown(board)
+    assert md.startswith("# Leaderboard: t")
+    assert "PARTIAL RESULTS: 2 of 4 games finished" in md
+    assert "Games finished: 2 / 4 (partial)." in md
+    assert "seats with failures: z." in md
+    sat_section, imp_section = md.split("## Impressiveness")
+    sat_order = [line.split("|")[2].strip() for line in sat_section.splitlines() if "`p/" in line]
+    imp_order = [line.split("|")[2].strip() for line in imp_section.splitlines() if "`p/" in line]
+    assert sat_order == ["y", "z", "x"] and imp_order == ["z", "x", "y"]
+
+    complete = aggregate([G1, G2], {**MANIFEST, "games": ["1_0", "1_1"]})
+    assert not complete.partial and "PARTIAL" not in render_markdown(complete)
+    assert aggregate([G1, G2]).games_expected == 2  # no manifest: what is on disk
+
+
+def test_seat_without_games_is_listed_last_with_empty_metrics():
+    manifest = {
+        **MANIFEST,
+        "seats": [*MANIFEST["seats"], {"id": "w", "family": "fw", "model": "p/w"}],
+    }
+    board = aggregate([G1], manifest)
+    w = _row(board, "w")
+    assert w.games == 0 and w.mean_satisfaction is None and w.win_rate is None
+    md = render_markdown(board)
+    rows = [line for line in md.splitlines() if "`p/" in line]
+    assert rows[3].split("|")[2].strip() == "w" and "–" in rows[3]
+    table = list(csv.DictReader(io.StringIO(render_csv(board))))
+    assert [r["seat_id"] for r in table] == ["x", "y", "z", "w"]  # config order
+    assert table[3]["mean_satisfaction"] == "" and table[3]["games"] == "0"
+    assert float(table[0]["mean_satisfaction"]) == 10.0
+
+
+def test_build_report_regenerates_identical_files(tmp_path):
+    games = tmp_path / "run" / "games"
+    games.mkdir(parents=True)
+    for g in (G2, G1):
+        (games / f"{g['seed']}_{g['rotation']}.json").write_text(json.dumps(g))
+    (tmp_path / "run" / "manifest.json").write_text(json.dumps(MANIFEST))
+    board = build_report(tmp_path / "run")
+    assert board.games_finished == 2
+    files = [(tmp_path / "run" / f).read_text() for f in (LEADERBOARD_MD, LEADERBOARD_CSV)]
+    build_report(tmp_path / "run")
+    assert [(tmp_path / "run" / f).read_text() for f in (LEADERBOARD_MD, LEADERBOARD_CSV)] == files
+    assert files[0] == render_markdown(aggregate([G1, G2], MANIFEST))
+
+
+def test_build_report_rejects_a_directory_without_games(tmp_path):
+    with pytest.raises(ReportError, match="no games/ directory"):
+        build_report(tmp_path)
+    (tmp_path / "games").mkdir()
+    with pytest.raises(ReportError, match="no finished games"):
+        build_report(tmp_path)
+    (tmp_path / "games" / "1_0.json").write_text("{not json")
+    with pytest.raises(ReportError, match="cannot read game file"):
+        build_report(tmp_path)
