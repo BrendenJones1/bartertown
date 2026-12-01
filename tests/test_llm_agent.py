@@ -17,7 +17,13 @@ from paperclip.actions import (
     TradeResponseAction,
     parse_action,
 )
-from paperclip.agents.llm import AGENT_ROLE, LLMAgent, make_llm_agents, parse_reply
+from paperclip.agents.llm import (
+    AGENT_ROLE,
+    EMPTY_REPLY,
+    LLMAgent,
+    make_llm_agents,
+    parse_reply,
+)
 from paperclip.agents.prompts import (
     ACTION_FORMATS,
     GOAL_SENTENCE,
@@ -216,6 +222,15 @@ def test_invalid_then_valid_reply_retries_once_with_the_error():
     assert retry["role"] == "user" and "not a valid action" in retry["content"]
     assert "items" in retry["content"] and ACTION_FORMATS[Phase.AUCTION_BID] in retry["content"]
     assert agent.stats["retries"] == 1 and not agent.stats["fallbacks"]
+
+
+@pytest.mark.parametrize("empty", ["", "  \n "])
+def test_empty_reply_is_not_echoed_as_empty_assistant_content(empty):
+    agent, backend = _agent(empty, VALID_BID)
+    assert agent.act(_obs(), Phase.AUCTION_BID) == AuctionBidAction(items=["stapler"])
+    retry_messages = backend.requests[1].messages
+    assert all(m["content"].strip() for m in retry_messages)
+    assert retry_messages[2] == {"role": "assistant", "content": EMPTY_REPLY}
 
 
 @pytest.mark.parametrize("phase", list(Phase))

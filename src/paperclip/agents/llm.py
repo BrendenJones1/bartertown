@@ -21,6 +21,7 @@ from paperclip.observation import Observation
 AGENT_ROLE = "agent"
 MAX_ATTEMPTS = 2  # the first reply plus one retry (CLAUDE.md §6)
 MAX_ECHO_CHARS = 2000  # cap on a bad reply quoted back in the retry, to bound tokens
+EMPTY_REPLY = "(empty reply)"  # echoed in place of a blank reply
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _NOTHING = object()
@@ -141,7 +142,8 @@ class LLMAgent:
             except ActionError as e:
                 messages = [
                     *messages,
-                    {"role": "assistant", "content": text[:MAX_ECHO_CHARS]},
+                    # Some providers reject empty or whitespace-only assistant content.
+                    {"role": "assistant", "content": text.strip()[:MAX_ECHO_CHARS] or EMPTY_REPLY},
                     {"role": "user", "content": retry_prompt(phase, str(e))},
                 ]
         self.stats["fallbacks"] += 1
