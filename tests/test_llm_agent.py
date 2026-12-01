@@ -127,8 +127,9 @@ def test_action_formats_name_exactly_the_schema_fields(phase):
     fmt = ACTION_FORMATS[phase]
     for field in SCHEMAS[phase].model_fields:
         assert f'"{field}"' in fmt
-    if phase is Phase.TRADE_OFFER:
-        for field in SCHEMAS[phase].model_fields["offer"].annotation.__args__[0].model_fields:
+    nested = {Phase.TRADE_OFFER: "offer", Phase.CRAFT: "craft"}.get(phase)
+    if nested:
+        for field in SCHEMAS[phase].model_fields[nested].annotation.__args__[0].model_fields:
             assert f'"{field}"' in fmt
 
 

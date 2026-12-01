@@ -9,6 +9,7 @@ import pytest
 
 from paperclip.actions import Phase
 from paperclip.agents.scripted import RandomTrader, ScriptedAgent
+from paperclip.appraisal import FixedAppraiser
 from paperclip.config import load_config
 from paperclip.engine import ERROR_MESSAGE_CHARS, new_game, run_game, run_turn, trade_order
 from paperclip.observation import NewsItem, Notice, OfferRecord, build_observation
@@ -261,7 +262,7 @@ class Raiser(RandomTrader):
 def _game_with_raiser(phases, seat=3, error=None):
     agents = [RandomTrader(SEED, i) for i in range(N)]
     agents[seat] = Raiser(SEED, seat, phases, error)
-    return run_game(_world(), GAME, agents)
+    return run_game(_world(), GAME, agents, FixedAppraiser())
 
 
 @pytest.mark.parametrize("phase", list(Phase))
@@ -280,8 +281,11 @@ def test_agent_exception_is_logged_and_treated_as_pass(phase):
     elif phase is Phase.TRADE_RESPONSE:
         assert not [e for e in _offers(state) if e["to_seat"] == 3 and e["outcome"] == "accepted"]
         assert any(e["to_seat"] == 3 and e["outcome"] == "rejected" for e in _offers(state))
-    else:
+    elif phase is Phase.AUCTION_BID:
         assert not [e for e in state.events if e["type"] == "auction" and "3" in e["bids"]]
+    else:
+        assert not [e for e in state.events if e["type"] == "craft" and e["seat"] == 3]
+        assert any(e["type"] == "craft" for e in state.events)
     assert _game_with_raiser([phase]).events == state.events  # deterministic
 
 

@@ -1,10 +1,12 @@
 """Audit the text actually sent to models (CLAUDE.md §6): no hidden numbers, ever.
 
 Plays a full game with mock LLM agents in a world where every base value, every seat's
-preference multiplier and every trend multiplier is a distinctive number, records every
-message sent for each seat, and checks none of the forbidden numbers appears in it.
+preference multiplier, every trend multiplier and every crafted item's appraisal is a
+distinctive number, records every message sent for each seat, and checks none of the
+forbidden numbers appears in it.
 """
 
+import json
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -14,13 +16,14 @@ from paperclip.agents.llm import LLMAgent, mock_agent_backend
 from paperclip.agents.prompts import parse_state
 from paperclip.config import load_config
 from paperclip.engine import run_game
+from paperclip.judges import CRAFTING_JUDGE_ROLE, LLMAppraiser, register_mock_judges
 from paperclip.llm.client import LLMClient
+from paperclip.llm.mock import MockBackend
 from paperclip.world import CATEGORIES, TrendShock, generate_world, load_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
-GAME = load_config(ROOT / "config" / "tournament.yaml").game.model_copy(
-    update={"turns": 5, "starting_value_ceiling": 1e9}
-)
+CONFIG = load_config(ROOT / "config" / "tournament.yaml")
+GAME = CONFIG.game.model_copy(update={"turns": 5, "starting_value_ceiling": 1e9})
 N = 8
 SEED = 101
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
@@ -65,15 +68,43 @@ def _all_values(world):
     return values
 
 
+def _craft_values(state):
+    """Every number a craft produced (scores, median, input sum, cap, value), plus the
+    crafted item's value after each later trend shock."""
+    values = []
+    for e in (e for e in state.events if e["type"] == "craft"):
+        values += [e["panel_median"], e["input_value"], e["cap"], e["value"]]
+        values += e["scores"].values()
+        v = e["value"]
+        for shock in state.world.trends:
+            if shock.turn > e["turn"] and shock.category == e["category"]:
+                v *= shock.multiplier
+                values.append(v)
+    return values
+
+
+def _distinctive_judge(request, rng):
+    # 40013.371 + ..., distinctive and always under the cap (inputs are worth 30011+ each).
+    return json.dumps({"score": round(40013.371 + 997 * rng.random(), 3), "justification": "ok"})
+
+
+def _appraiser():
+    backend = register_mock_judges(MockBackend(seed=5))
+    backend.register(CRAFTING_JUDGE_ROLE, _distinctive_judge)
+    return LLMAppraiser.for_seats(LLMClient(backend), CONFIG.judges, CONFIG.seats)
+
+
 def test_no_values_foreign_preferences_or_trend_multipliers_in_any_prompt():
     world = _distinctive_world()
     inner = mock_agent_backend(seed=3)
     backends = [Recording(inner) for _ in range(N)]
     agents = [LLMAgent(LLMClient(b), "mock/model", GAME.agent_temperature) for b in backends]
-    state = run_game(world, GAME, agents)
+    state = run_game(world, GAME, agents, _appraiser())
     assert state.ticker and any(r.winner is not None for r in state.auction_results)
+    assert any(e["type"] == "craft" for e in state.events)
 
-    values = _all_values(world)
+    values = _all_values(world) + _craft_values(state)
+    assert any(v > 40000 for v in _craft_values(state))
     multipliers = {m for s in world.trends for m in (s.multiplier, round(s.multiplier, 2))}
     phases_seen = set()
     for seat, backend in enumerate(backends):

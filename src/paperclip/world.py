@@ -96,7 +96,12 @@ def load_anchors(path: str | Path = DEFAULT_ANCHORS_PATH) -> list[Anchor]:
 
 @dataclass(frozen=True)
 class Item:
-    """A concrete item instance in a game. ``id`` is unique within the world."""
+    """A concrete item instance in a game. ``id`` is unique within the world.
+
+    A crafted item (CLAUDE.md §5.4) has ``crafted=True``, the crafting seat in ``crafted_by``,
+    the destroyed input ids in ``lineage``, its own id as ``catalog_id``, and its capped value
+    at creation as ``base_value``.
+    """
 
     id: str
     catalog_id: str
@@ -104,6 +109,9 @@ class Item:
     category: str
     base_value: float
     description: str
+    crafted: bool = False
+    crafted_by: int | None = None  # seat position
+    lineage: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -138,6 +138,11 @@ def visible_item_ref(state: GameState, item_id: str, seats: Sequence[int]) -> It
     return ItemRef(id=item_id, name="unknown item", category="unknown")
 
 
+def own_item(state: GameState, item_id: str) -> OwnItem:
+    item = state.items[item_id]
+    return OwnItem(id=item.id, name=item.name, category=item.category, description=item.description)
+
+
 def lot_view(state: GameState, item_id: str) -> LotView:
     item = state.items[item_id]
     return LotView(id=item.id, name=item.name, category=item.category, description=item.description)
@@ -166,7 +171,6 @@ def build_observation(
     pending_offer: OfferView | None = None,
     auction_lot: LotView | None = None,
 ) -> Observation:
-    own = [state.items[i] for i in state.inventories[seat]]
     window = state.game.history_window
     return Observation(
         seat=seat,
@@ -175,10 +179,7 @@ def build_observation(
         phase=phase,
         trade_round=trade_round,
         trade_rounds_per_turn=state.game.trade_rounds_per_turn,
-        inventory=[
-            OwnItem(id=i.id, name=i.name, category=i.category, description=i.description)
-            for i in own
-        ],
+        inventory=[own_item(state, i) for i in state.inventories[seat]],
         preferences=dict(state.world.preferences[seat]),
         others=[
             SeatInventory(seat=s, items=[item_ref(state, i) for i in inv])

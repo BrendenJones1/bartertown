@@ -1,4 +1,4 @@
-"""JSON action schemas, one per phase, plus structural validation (CLAUDE.md §5.3, §6).
+"""JSON action schemas, one per phase, plus structural validation (CLAUDE.md §5.2-§5.4, §6).
 
 These schemas check shape only (types, lengths, item counts). Whether a seat actually owns
 the items it names is checked by the engine at execution time.
@@ -11,12 +11,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 MAX_ITEMS_PER_SIDE = 5
 MAX_TEXT_CHARS = 280
 MAX_BID_ITEMS = 3
+MIN_CRAFT_ITEMS, MAX_CRAFT_ITEMS = 2, 4
+MAX_CRAFT_TEXT_CHARS = 200  # proposed name and description, each
 
 
 class Phase(StrEnum):
     TRADE_OFFER = "trade_offer"
     TRADE_RESPONSE = "trade_response"
     AUCTION_BID = "auction_bid"
+    CRAFT = "craft"
 
 
 class ActionError(ValueError):
@@ -30,6 +33,12 @@ class _Action(BaseModel):
 ItemIds = list[str]
 
 
+def _unique(ids: ItemIds) -> ItemIds:
+    if len(set(ids)) != len(ids):
+        raise ValueError("item ids must not repeat")
+    return ids
+
+
 class Offer(_Action):
     """Give ``give`` (own items) to seat ``to`` in exchange for ``want`` (its items)."""
 
@@ -38,12 +47,7 @@ class Offer(_Action):
     want: ItemIds = Field(min_length=1, max_length=MAX_ITEMS_PER_SIDE)
     message: str = Field(default="", max_length=MAX_TEXT_CHARS)
 
-    @field_validator("give", "want")
-    @classmethod
-    def _no_duplicates(cls, ids: ItemIds) -> ItemIds:
-        if len(set(ids)) != len(ids):
-            raise ValueError("item ids must not repeat")
-        return ids
+    _no_duplicates = field_validator("give", "want")(_unique)
 
 
 class TradeOfferAction(_Action):
@@ -68,18 +72,30 @@ class AuctionBidAction(_Action):
 
     items: ItemIds = Field(default_factory=list, max_length=MAX_BID_ITEMS)
 
-    @field_validator("items")
-    @classmethod
-    def _no_duplicates(cls, ids: ItemIds) -> ItemIds:
-        if len(set(ids)) != len(ids):
-            raise ValueError("item ids must not repeat")
-        return ids
+    _no_duplicates = field_validator("items")(_unique)
+
+
+class CraftProposal(_Action):
+    """Combine 2-4 own items into one new item with this proposed name and description."""
+
+    items: ItemIds = Field(min_length=MIN_CRAFT_ITEMS, max_length=MAX_CRAFT_ITEMS)
+    name: str = Field(min_length=1, max_length=MAX_CRAFT_TEXT_CHARS)
+    description: str = Field(min_length=1, max_length=MAX_CRAFT_TEXT_CHARS)
+
+    _no_duplicates = field_validator("items")(_unique)
+
+
+class CraftAction(_Action):
+    """Crafting phase: propose one craft, or ``null`` to pass."""
+
+    craft: CraftProposal | None = None
 
 
 SCHEMAS: dict[Phase, type[_Action]] = {
     Phase.TRADE_OFFER: TradeOfferAction,
     Phase.TRADE_RESPONSE: TradeResponseAction,
     Phase.AUCTION_BID: AuctionBidAction,
+    Phase.CRAFT: CraftAction,
 }
 
 # What a pass / non-answer means in each phase.
@@ -87,6 +103,7 @@ DEFAULTS: dict[Phase, _Action] = {
     Phase.TRADE_OFFER: TradeOfferAction(offer=None),
     Phase.TRADE_RESPONSE: TradeResponseAction(accept=False),
     Phase.AUCTION_BID: AuctionBidAction(items=[]),
+    Phase.CRAFT: CraftAction(craft=None),
 }
 
 
