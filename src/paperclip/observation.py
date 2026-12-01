@@ -127,9 +127,7 @@ def item_ref(state: GameState, item_id: str) -> ItemRef:
 
 def lot_view(state: GameState, item_id: str) -> LotView:
     item = state.items[item_id]
-    return LotView(
-        id=item.id, name=item.name, category=item.category, description=item.description
-    )
+    return LotView(id=item.id, name=item.name, category=item.category, description=item.description)
 
 
 def build_observation(

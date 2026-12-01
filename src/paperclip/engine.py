@@ -1,13 +1,14 @@
 """Pure, deterministic game engine (CLAUDE.md §5, §8).
 
 NO network, NO LLM imports. Agents are injected and only ever see ``Observation`` objects
-built by ``paperclip.observation``. The engine itself draws no randomness.
+built by ``paperclip.observation``. The only randomness is the seeded auction tie-break.
 
 A game is a ``GameState`` advanced by ``run_turn``; each turn runs the phase functions in
-CLAUDE.md §5 order. Implemented here: §5.1 news, §5.3 trading. The auction (§5.2),
-crafting (§5.4) and end-of-game scoring (§5.5) plug into the marked places.
+CLAUDE.md §5 order. Implemented here: §5.1 news, §5.2 auction, §5.3 trading. Crafting (§5.4)
+and end-of-game scoring (§5.5) plug into the marked places.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -24,7 +25,9 @@ from paperclip.observation import (
     TradeRecord,
     build_observation,
     item_ref,
+    lot_view,
 )
+from paperclip.rng import rng_for
 from paperclip.world import Item, World
 
 
@@ -90,6 +93,94 @@ def news_phase(state: GameState) -> None:
         )
 
 
+# --- §5.2 Auction ------------------------------------------------------------
+
+
+def bid_problem(state: GameState, seat: int, items: Sequence[str]) -> str | None:
+    """Why ``seat`` cannot bid ``items`` right now, or None if it can.
+
+    Unknown ids and ids held by someone else (or in the reserve) get the same answer, so the
+    feedback reveals nothing about items the seat cannot see.
+    """
+    for item_id in items:
+        if item_id not in state.inventories[seat]:
+            return f"{item_id[:40]!r} is not in your inventory"
+    return None
+
+
+def auction_phase(state: GameState, agents: Sequence[Agent]) -> None:
+    """Draw this turn's lots from the front of the reserve, then auction them one by one."""
+    count = min(state.game.auction_items_per_turn, len(state.reserve))
+    lots = [state.reserve.pop(0) for _ in range(count)]
+    for index, lot in enumerate(lots):
+        _auction_lot(state, agents, index, lot)
+
+
+def _auction_lot(state: GameState, agents: Sequence[Agent], index: int, lot: str) -> None:
+    # Sealed: every seat bids before anything is resolved or revealed.
+    bids: dict[int, list[str]] = {}
+    for seat in range(state.num_seats):
+        bid = _collect_bid(state, agents, seat, lot)
+        if bid:
+            bids[seat] = bid
+    if not bids:
+        state.reserve.append(lot)
+        _announce(state, index, lot, None, [], {})
+        return
+    totals = {seat: math.fsum(state.values[i] for i in ids) for seat, ids in bids.items()}
+    best = max(totals.values())
+    tied = sorted(seat for seat, total in totals.items() if total == best)
+    # A tie-break stream per (seed, turn, lot): independent of any other call history.
+    rng = rng_for(state.world.seed, f"auction-tie:{state.turn}:{index}")
+    winner = tied[0] if len(tied) == 1 else rng.choice(tied)
+    for item_id in bids[winner]:
+        state.inventories[winner].remove(item_id)
+    state.reserve.extend(bids[winner])  # the winning bundle is recycled
+    state.inventories[winner].append(lot)
+    _announce(state, index, lot, winner, bids[winner], bids, total=best)
+
+
+def _collect_bid(state: GameState, agents: Sequence[Agent], seat: int, lot: str) -> list[str]:
+    """``seat``'s bid on ``lot`` as item ids; empty for a pass or an invalid bid."""
+    action = _act(state, agents, seat, Phase.AUCTION_BID, None, auction_lot=lot_view(state, lot))
+    problem = bid_problem(state, seat, action.items)
+    if problem is not None:
+        state.log("invalid_bid", seat=seat, lot=lot, items=list(action.items), reason=problem)
+        text = f"Your bid on {state.items[lot].name!r} was invalid and treated as a pass: {problem}"
+        state.history[seat].append(Notice(turn=state.turn, text=text))
+        return []
+    return list(action.items)
+
+
+def _announce(
+    state: GameState,
+    index: int,
+    lot: str,
+    winner: int | None,
+    winning_bid: list[str],
+    bids: dict[int, list[str]],
+    total: float = 0.0,
+) -> None:
+    """Publish the result (who won, what they paid; never values) and log the full detail."""
+    state.auction_results.append(
+        AuctionResult(
+            turn=state.turn,
+            lot=item_ref(state, lot),
+            winner=winner,
+            winning_bid=[item_ref(state, i) for i in winning_bid],
+        )
+    )
+    state.log(
+        "auction",
+        lot_index=index,
+        lot=lot,
+        winner=winner,
+        winning_bid=list(winning_bid),
+        winning_total=total,
+        bids={str(seat): list(ids) for seat, ids in bids.items()},
+    )
+
+
 # --- §5.3 Trading ------------------------------------------------------------
 
 
@@ -121,7 +212,7 @@ def trade_phase(state: GameState, agents: Sequence[Agent]) -> None:
             _trade_turn(state, agents, seat, rnd)
 
 
-def _act(state: GameState, agents: Sequence[Agent], seat: int, phase: Phase, rnd: int, **kw):
+def _act(state: GameState, agents: Sequence[Agent], seat: int, phase: Phase, rnd: int | None, **kw):
     """Ask ``seat`` to act; a malformed action is logged, reported to it, and becomes a pass."""
     obs = build_observation(state, seat, phase, trade_round=rnd, **kw)
     raw = agents[seat].act(obs, phase)
@@ -196,7 +287,7 @@ def run_turn(state: GameState, agents: Sequence[Agent]) -> None:
     state.turn += 1
     state.log("turn_start")
     news_phase(state)
-    # §5.2 auction phase goes here.
+    auction_phase(state, agents)
     trade_phase(state, agents)
     # §5.4 crafting phase goes here.
 
