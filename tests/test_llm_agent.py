@@ -28,7 +28,13 @@ from paperclip.agents.prompts import (
 )
 from paperclip.config import load_config
 from paperclip.engine import new_game
-from paperclip.llm.client import BackendResponse, LLMClient, LLMError, TransientLLMError
+from paperclip.llm.client import (
+    BackendResponse,
+    LLMClient,
+    LLMError,
+    MissingAPIKeyError,
+    TransientLLMError,
+)
 from paperclip.observation import OfferView, build_observation, item_ref, lot_view
 from paperclip.world import generate_world
 
@@ -232,6 +238,19 @@ def test_provider_error_on_retry_is_a_pass():
     agent, backend = _agent("junk", LLMError("down"))
     assert agent.act(_obs(), Phase.AUCTION_BID) == DEFAULTS[Phase.AUCTION_BID]
     assert len(backend.requests) == 2
+
+
+def test_missing_api_key_propagates():
+    agent, backend = _agent(MissingAPIKeyError("set OPENAI_API_KEY"))
+    with pytest.raises(MissingAPIKeyError):
+        agent.act(_obs(), Phase.AUCTION_BID)
+    assert len(backend.requests) == 1 and not agent.stats["llm_errors"]
+
+
+def test_missing_api_key_on_retry_propagates():
+    agent, _ = _agent("junk", MissingAPIKeyError("set OPENAI_API_KEY"))
+    with pytest.raises(MissingAPIKeyError):
+        agent.act(_obs(), Phase.AUCTION_BID)
 
 
 def test_programming_errors_propagate():

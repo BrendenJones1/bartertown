@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from paperclip.actions import DEFAULTS, ActionError, Phase, parse_action
 from paperclip.agents.prompts import STATE_HEADER, build_messages, parse_state, retry_prompt
 from paperclip.config import Seat
-from paperclip.llm.client import LLMClient, LLMError, LLMRequest
+from paperclip.llm.client import LLMClient, LLMError, LLMRequest, MissingAPIKeyError
 from paperclip.llm.mock import MockBackend
 from paperclip.observation import Observation
 
@@ -99,7 +99,8 @@ class LLMAgent:
     """Implements ``agents.base.Agent`` by asking ``model`` through ``client``.
 
     ``stats`` counts calls, retries, fallbacks to pass after two bad replies, and provider
-    errors (``LLMError`` after the client's own retries), which also become a pass.
+    errors (``LLMError`` after the client's own retries), which also become a pass. A
+    ``MissingAPIKeyError`` is a configuration error and propagates.
     """
 
     def __init__(
@@ -130,6 +131,8 @@ class LLMAgent:
                     role=AGENT_ROLE,
                     max_tokens=self.max_tokens,
                 ).text
+            except MissingAPIKeyError:
+                raise  # configuration error: must stop the run, not pass every action
             except LLMError:
                 self.stats["llm_errors"] += 1
                 return DEFAULTS[phase]
