@@ -26,9 +26,12 @@ from paperclip.observation import (
     build_observation,
     item_ref,
     lot_view,
+    visible_item_ref,
 )
 from paperclip.rng import rng_for
 from paperclip.world import Item, World
+
+ERROR_MESSAGE_CHARS = 300  # longest agent exception message kept in the event log
 
 
 @dataclass
@@ -129,7 +132,8 @@ def _auction_lot(state: GameState, agents: Sequence[Agent], index: int, lot: str
         return
     totals = {seat: math.fsum(state.values[i] for i in ids) for seat, ids in bids.items()}
     best = max(totals.values())
-    tied = sorted(seat for seat, total in totals.items() if total == best)
+    # Totals equal up to float rounding (10 * 1.3 vs 13) count as ties.
+    tied = sorted(s for s, total in totals.items() if math.isclose(total, best, rel_tol=1e-9))
     # A tie-break stream per (seed, turn, lot): independent of any other call history.
     rng = rng_for(state.world.seed, f"auction-tie:{state.turn}:{index}")
     winner = tied[0] if len(tied) == 1 else rng.choice(tied)
@@ -191,18 +195,19 @@ def trade_order(turn: int, num_seats: int) -> list[int]:
 
 
 def offer_problem(state: GameState, seat: int, offer: Offer) -> str | None:
-    """Why ``seat`` cannot make ``offer`` right now, or None if it is executable."""
+    """Why ``seat`` cannot make ``offer`` right now, or None if it is executable.
+
+    An id that does not exist, sits in the hidden reserve, or is held by a third seat gets the
+    same answer, so the feedback reveals nothing about items the seat cannot see.
+    """
     if not 0 <= offer.to < state.num_seats:
         return f"there is no seat {offer.to}"
     if offer.to == seat:
         return "you cannot trade with yourself"
     for side, owner in ((offer.give, seat), (offer.want, offer.to)):
         for item_id in side:
-            if item_id not in state.items:
-                return f"unknown item {item_id!r}"
             if item_id not in state.inventories[owner]:
-                who = "you do" if owner == seat else f"seat {owner} does"
-                return f"{who} not own {item_id!r}"
+                return f"{item_id[:40]!r} is not currently held by the seat that would give it"
     return None
 
 
@@ -213,9 +218,24 @@ def trade_phase(state: GameState, agents: Sequence[Agent]) -> None:
 
 
 def _act(state: GameState, agents: Sequence[Agent], seat: int, phase: Phase, rnd: int | None, **kw):
-    """Ask ``seat`` to act; a malformed action is logged, reported to it, and becomes a pass."""
+    """Ask ``seat`` to act; a malformed action is logged, reported to it, and becomes a pass.
+
+    An agent that raises is logged as ``agent_error`` and also becomes a pass. Only
+    ``Exception`` is caught, so KeyboardInterrupt and SystemExit still stop a run.
+    """
     obs = build_observation(state, seat, phase, trade_round=rnd, **kw)
-    raw = agents[seat].act(obs, phase)
+    try:
+        raw = agents[seat].act(obs, phase)
+    except Exception as e:
+        state.log(
+            "agent_error",
+            round=rnd,
+            seat=seat,
+            phase=str(phase),
+            error_type=type(e).__name__,
+            message=str(e)[:ERROR_MESSAGE_CHARS],
+        )
+        return DEFAULTS[phase]
     try:
         return parse_action(phase, raw)
     except ActionError as e:
@@ -235,8 +255,8 @@ def _trade_turn(state: GameState, agents: Sequence[Agent], seat: int, rnd: int) 
         round=rnd,
         from_seat=seat,
         to_seat=offer.to,
-        give=[item_ref(state, i) for i in offer.give],
-        want=[item_ref(state, i) for i in offer.want],
+        give=[visible_item_ref(state, i, (seat, offer.to)) for i in offer.give],
+        want=[visible_item_ref(state, i, (seat, offer.to)) for i in offer.want],
         message=offer.message,
     )
     # Offers resolve one at a time and execute immediately on acceptance, so this check runs

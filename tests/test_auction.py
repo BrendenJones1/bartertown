@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -141,6 +142,32 @@ def test_tie_is_broken_by_seeded_rng_and_is_reproducible():
     assert winners == {0, 1}
 
 
+def test_totals_equal_up_to_float_rounding_are_a_tie():
+    assert math.fsum([0.1, 0.2]) != 0.3  # the premise: exact == would see a difference
+    winners = set()
+    for seed in range(1, 31):
+        w = _world(seed)
+        a1, a2, b = w.inventories[0][0], w.inventories[0][1], w.inventories[1][0]
+        bids = {0: _bid(a1, a2), 1: _bid(b)}
+        vals = {a1: 0.1, a2: 0.2, b: 0.3}
+        _, state, _ = _auction(bids, vals, seed=seed)
+        winner = state.auction_results[0].winner
+        # Seeded like any other tie: reproducible, and independent of which total rounds higher.
+        assert _auction(bids, vals, seed=seed)[1].auction_results[0].winner == winner
+        winners.add(winner)
+        [event] = _auctions(state)
+        assert event["winner"] == winner and event["winning_total"] == pytest.approx(0.3)
+    assert winners == {0, 1}  # both seats win for some seed: not decided by rounding
+
+
+def test_totals_that_differ_beyond_tolerance_are_not_a_tie():
+    for seed in range(1, 11):
+        w = _world(seed)
+        a, b = w.inventories[0][0], w.inventories[1][0]
+        _, state, _ = _auction({0: _bid(a), 1: _bid(b)}, {a: 7.0, b: 7.0 * (1 + 1e-6)}, seed=seed)
+        assert state.auction_results[0].winner == 1
+
+
 def test_three_way_tie_only_picks_among_tied_seats():
     w = _world()
     ids = [w.inventories[s][0] for s in range(4)]
@@ -198,6 +225,43 @@ def test_invalid_bid_alone_means_everyone_passed():
     w = _world()
     _, state, _ = _auction({0: _bid(w.inventories[1][0])})
     assert state.auction_results[0].winner is None
+
+
+def test_item_won_with_on_lot_one_is_gone_when_bid_again_on_lot_two():
+    w = _world()
+    lot1, lot2 = w.reserve[:2]
+    x, y = w.inventories[0][0], w.inventories[1][0]
+    state = new_game(w, GAME)  # two lots per turn
+    state.turn = 1
+    agents = _agents(
+        s0=ScriptedAgent(bids=[_bid(x), _bid(x)]),  # wins lot 1 with x, then bids x again
+        s1=ScriptedAgent(bids=[_bid(), _bid(y)]),  # passes on lot 1, bids y on lot 2
+    )
+    auction_phase(state, agents)
+
+    first, second = state.auction_results
+    assert (first.lot.id, first.winner) == (lot1, 0) and [r.id for r in first.winning_bid] == [x]
+    # Seat 0 no longer owns x (it was recycled), so the second bid is an invalid pass...
+    [bad] = [e for e in state.events if e["type"] == "invalid_bid"]
+    assert (bad["seat"], bad["lot"], bad["items"]) == (0, lot2, [x])
+    [notice] = state.history[0]
+    assert isinstance(notice, Notice) and "invalid" in notice.text
+    # ...so seat 1's bid wins lot 2 unopposed.
+    assert (second.lot.id, second.winner) == (lot2, 1)
+    assert _auctions(state)[1]["bids"] == {"1": [y]}
+    assert x in state.reserve and x not in state.inventories[0]
+    assert lot1 in state.inventories[0] and lot2 in state.inventories[1]
+    assert _held(state) == _held(new_game(w, GAME))
+
+
+def test_bidding_a_won_with_item_again_alone_leaves_lot_two_unsold():
+    w = _world()
+    x = w.inventories[0][0]
+    state = new_game(w, GAME)
+    state.turn = 1
+    auction_phase(state, _agents(s0=ScriptedAgent(bids=[_bid(x), _bid(x)])))
+    assert [r.winner for r in state.auction_results] == [0, None]
+    assert [e["type"] for e in state.events] == ["auction", "invalid_bid", "auction"]
 
 
 def test_invalid_bid_feedback_does_not_reveal_unseen_items():

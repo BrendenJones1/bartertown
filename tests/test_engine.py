@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from collections import Counter
@@ -9,8 +10,8 @@ import pytest
 from paperclip.actions import Phase
 from paperclip.agents.scripted import RandomTrader, ScriptedAgent
 from paperclip.config import load_config
-from paperclip.engine import new_game, run_game, run_turn, trade_order
-from paperclip.observation import NewsItem, Notice, OfferRecord
+from paperclip.engine import ERROR_MESSAGE_CHARS, new_game, run_game, run_turn, trade_order
+from paperclip.observation import NewsItem, Notice, OfferRecord, build_observation
 from paperclip.world import TrendShock, generate_world
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,10 +126,10 @@ def test_rejected_trade_changes_nothing():
 @pytest.mark.parametrize(
     ("make_offer", "reason"),
     [
-        (lambda w: _offer(1, w.inventories[2][:1], w.inventories[1][:1]), "you do not own"),
-        (lambda w: _offer(1, w.inventories[0][:1], w.inventories[2][:1]), "seat 1 does not own"),
-        (lambda w: _offer(1, ["no-such-item"], w.inventories[1][:1]), "unknown item"),
-        (lambda w: _offer(1, w.inventories[0][:1], [w.reserve[0]]), "seat 1 does not own"),
+        (lambda w: _offer(1, w.inventories[2][:1], w.inventories[1][:1]), "not currently held"),
+        (lambda w: _offer(1, w.inventories[0][:1], w.inventories[2][:1]), "not currently held"),
+        (lambda w: _offer(1, ["no-such-item"], w.inventories[1][:1]), "not currently held"),
+        (lambda w: _offer(1, w.inventories[0][:1], [w.reserve[0]]), "not currently held"),
         (lambda w: _offer(0, w.inventories[0][:1], w.inventories[0][1:2]), "yourself"),
         (lambda w: _offer(99, w.inventories[0][:1], w.inventories[1][:1]), "no seat 99"),
     ],
@@ -144,6 +145,56 @@ def test_unexecutable_offers_are_rejected_and_logged(make_offer, reason):
     assert isinstance(state.history[0][0], OfferRecord) and reason in state.history[0][0].reason
     assert Phase.TRADE_RESPONSE not in {o.phase for o in s1.seen}  # recipient never asked
     assert state.history[1] == []
+
+
+def _hidden_probe_game(w, hidden: str, side: str):
+    """Seat 0 names ``hidden`` on one side of an offer to seat 1; run two trade rounds."""
+    own, theirs = w.inventories[0][0], w.inventories[1][0]
+    bad = _offer(1, [hidden], [theirs]) if side == "give" else _offer(1, [own], [hidden])
+    s0 = ScriptedAgent(offers=[bad])
+    game = ONE_TURN.model_copy(update={"trade_rounds_per_turn": 2, "auction_items_per_turn": 0})
+    state = run_game(w, game, _agents(s0=s0, s1=ScriptedAgent(responses=[{"accept": True}])))
+    return state, s0
+
+
+@pytest.mark.parametrize("side", ["give", "want"])
+def test_offers_naming_unseen_ids_get_identical_feedback_and_leak_nothing(side):
+    w = _world()
+    seen_ids = {i for inv in w.inventories for i in inv}
+    # A reserve item whose name and description appear nowhere in what seat 0 normally sees.
+    baseline = json.dumps(build_observation(new_game(w, GAME), 0, Phase.TRADE_OFFER).model_dump())
+    secret = next(
+        w.items[i]
+        for i in w.reserve
+        if i not in seen_ids
+        and w.items[i].name not in baseline
+        and w.items[i].description not in baseline
+    )
+    third = w.inventories[2][0]  # held by a third seat, visible to seat 0 in `others`
+    outcomes = []
+    for hidden in (secret.id, "no-such-item", third):
+        state, s0 = _hidden_probe_game(w, hidden, side)
+        [event] = _offers(state)
+        [record] = state.history[0]
+        assert event["outcome"] == record.outcome == "invalid"
+        assert Phase.TRADE_RESPONSE not in {o.phase for o in s0.seen}
+        later = [o for o in s0.seen if o.history]  # observation after the invalid offer
+        assert later and later[-1].history == [record]
+        dumped = json.dumps([record.model_dump(), later[-1].model_dump(mode="json")["history"]])
+        outcomes.append(
+            (event["reason"].replace(repr(hidden), "<id>"), dumped.replace(hidden, "<id>"))
+        )
+        final = json.dumps(build_observation(state, 0, Phase.TRADE_OFFER).model_dump())
+        for text in (secret.name, secret.description):
+            assert text not in dumped and text not in final
+        if hidden == secret.id:
+            assert secret.category not in json.dumps(
+                record.model_dump()["give" if side == "give" else "want"]
+            )
+    reasons = {reason for reason, _ in outcomes}
+    assert len(reasons) == 1 and "not currently held" in reasons.pop()
+    # The recorded offer views (what the sender sees in its history) are identical too.
+    assert len({dumped for _, dumped in outcomes}) == 1
 
 
 @pytest.mark.parametrize(
@@ -177,7 +228,7 @@ def test_item_traded_away_earlier_in_round_is_rejected():
     state = run_game(w, ONE_TURN, _agents(s0=s0, s1=s1, s2=s2))
     first, second = _offers(state)
     assert first["outcome"] == "accepted"
-    assert second["outcome"] == "invalid" and "seat 0 does not own" in second["reason"]
+    assert second["outcome"] == "invalid" and "not currently held" in second["reason"]
     assert x in state.inventories[1]
 
 
@@ -189,6 +240,61 @@ def test_malformed_response_is_logged_and_treated_as_reject():
     assert [e["phase"] for e in state.events if e["type"] == "invalid_action"] == ["trade_response"]
     assert [e["outcome"] for e in _offers(state)] == ["rejected"]
     assert state.inventories == [list(inv) for inv in w.inventories]
+
+
+# --- agent exceptions --------------------------------------------------------
+
+
+class Raiser(RandomTrader):
+    """A trader that raises ``error`` in the given phases and plays normally otherwise."""
+
+    def __init__(self, seed, seat, phases, error=None):
+        super().__init__(seed, seat)
+        self.phases, self.error = set(phases), error or RuntimeError("boom " + "x" * 1000)
+
+    def act(self, observation, phase):
+        if phase in self.phases:
+            raise self.error
+        return super().act(observation, phase)
+
+
+def _game_with_raiser(phases, seat=3, error=None):
+    agents = [RandomTrader(SEED, i) for i in range(N)]
+    agents[seat] = Raiser(SEED, seat, phases, error)
+    return run_game(_world(), GAME, agents)
+
+
+@pytest.mark.parametrize("phase", list(Phase))
+def test_agent_exception_is_logged_and_treated_as_pass(phase):
+    state = _game_with_raiser([phase])
+    assert state.turn == GAME.turns
+    errors = [e for e in state.events if e["type"] == "agent_error"]
+    assert errors and {(e["seat"], e["phase"]) for e in errors} == {(3, str(phase))}
+    assert all(
+        e["error_type"] == "RuntimeError" and e["message"].startswith("boom") for e in errors
+    )
+    assert all(0 < len(e["message"]) <= ERROR_MESSAGE_CHARS for e in errors)  # truncated
+    # Treated as the phase's pass: seat 3 never offers / accepts / bids in that phase.
+    if phase is Phase.TRADE_OFFER:
+        assert not [e for e in _offers(state) if e["from_seat"] == 3]
+    elif phase is Phase.TRADE_RESPONSE:
+        assert not [e for e in _offers(state) if e["to_seat"] == 3 and e["outcome"] == "accepted"]
+        assert any(e["to_seat"] == 3 and e["outcome"] == "rejected" for e in _offers(state))
+    else:
+        assert not [e for e in state.events if e["type"] == "auction" and "3" in e["bids"]]
+    assert _game_with_raiser([phase]).events == state.events  # deterministic
+
+
+def test_agent_raising_in_every_phase_still_completes_deterministically():
+    a, b = _game_with_raiser(list(Phase)), _game_with_raiser(list(Phase))
+    assert a.events == b.events and a.turn == GAME.turns
+    assert {e["phase"] for e in a.events if e["type"] == "agent_error"} == {str(p) for p in Phase}
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(1)])
+def test_base_exceptions_are_not_swallowed(error):
+    with pytest.raises(type(error)):
+        _game_with_raiser([Phase.TRADE_OFFER], error=error)
 
 
 # --- news / trend shocks -----------------------------------------------------
