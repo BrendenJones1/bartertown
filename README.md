@@ -25,6 +25,9 @@ uv run paperclip report results/main-v1              # rebuild leaderboards from
 ```
 
 `run` writes `results/<run_id>/` (`games/<seed>_<rot>.json`, `calls.jsonl`, `leaderboard.md`,
-`leaderboard.csv`) and resumes: re-running skips finished games. It checks API keys before
-playing, plays `--jobs` games at once (default 8), and `--mock` tries a config end to end on
-the mock provider (no keys, no cost; results go to `results/<run_id>-mock/`).
+`leaderboard.csv`) and resumes: re-running skips finished games. Before playing it checks
+the API keys and makes one call to each distinct model. It plays `--jobs` games at once
+(default 8) and stops, without saving the game, if a model fails more than
+`--max-failure-rate` (default 5%) of its calls in a game. Ctrl-C abandons in-flight games
+and exits 130; re-run to resume. `--mock` tries a config end to end on the mock provider (no
+keys, no cost; results go to `results/<run_id>-mock/`, labelled as a mock run).
