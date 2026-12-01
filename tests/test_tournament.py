@@ -3,6 +3,7 @@
 Every game here runs on the mock provider: no network, no API keys.
 """
 
+import itertools
 import json
 import math
 from collections import Counter
@@ -274,7 +275,9 @@ def test_seat_whose_every_call_fails_stops_the_run_and_saves_nothing(tmp_path):
     summary, lines = _run(config, tmp_path, factory=_failing("mock/agent-3"))
     assert not summary.ok and summary.played == []
     (failure,) = summary.failures
-    assert "mock-3" in failure and "mock/agent-3" in failure and "all" in failure
+    assert "seat mock-3 (model mock/agent-3): " in failure
+    calls = failure.split("): ")[1].split(" LLM calls failed")[0]
+    assert calls.split("/")[0] == calls.split("/")[1]  # n/n
     assert sum("started" in line for line in lines) == 1  # no further game was started
     assert _games(tmp_path / "smoke") == {}
     board = (tmp_path / "smoke" / LEADERBOARD_MD).read_text()
@@ -284,7 +287,84 @@ def test_seat_whose_every_call_fails_stops_the_run_and_saves_nothing(tmp_path):
 def test_judge_model_whose_every_call_fails_stops_the_run(tmp_path):
     summary, _ = _run(_config(), tmp_path, factory=_failing("mock/judge-fam-b"))
     (failure,) = summary.failures
-    assert "judge model mock/judge-fam-b" in failure
+    assert "judge model mock/judge-fam-b (judge family fam-b)" in failure
+
+
+def _partly_failing(model, should_fail):
+    """A factory whose backend fails the n-th call (per game, from 0) to ``model`` when
+    ``should_fail(n)``, as when a quota runs out or rate limits outlast the retries."""
+
+    def factory(spec):
+        inner, counter = mock_backend_for(spec), itertools.count()
+
+        class _Backend:
+            def complete(self, request):
+                if request.model == model and should_fail(next(counter)):
+                    raise LLMError("RateLimitError: quota exceeded")
+                return inner.complete(request)
+
+        return _Backend()
+
+    return factory
+
+
+@pytest.mark.parametrize(
+    ("calls", "failed", "rate", "bad"),
+    [
+        (0, 0, 0.05, False),
+        (100, 5, 0.05, False),  # exactly at the limit is tolerated
+        (100, 6, 0.05, True),
+        (4, 1, 0.05, False),  # too few calls to judge a share ...
+        (4, 4, 0.05, True),  # ... but every call failing always counts
+        (1, 1, 0.5, True),
+        (5, 1, 0.05, True),
+        (5, 1, 0.2, False),
+    ],
+)
+def test_too_many_failures(calls, failed, rate, bad):
+    assert tournament.too_many_failures(calls, failed, rate) is bad
+
+
+def test_seat_failing_most_calls_is_not_saved_and_a_rerun_replays_the_game(tmp_path):
+    config = _config(turns=4)
+    summary, _ = _run(config, tmp_path, factory=_partly_failing("mock/agent-3", lambda n: n % 5))
+    assert not summary.ok and summary.played == [] and _games(tmp_path / "smoke") == {}
+    (failure,) = summary.failures
+    assert "seat mock-3 (model mock/agent-3): " in failure and "(limit 5% of calls" in failure
+    failed, calls = map(int, failure.split("): ")[1].split(" ")[0].split("/"))
+    assert calls >= 5 and 0.7 < failed / calls < 1  # most, but not all, calls failed
+    assert "re-run the same command" in failure
+
+    summary, _ = _run(config, tmp_path)  # the cause is fixed: the game is replayed
+    assert summary.ok and summary.played == ["1_0"]
+
+
+def test_failures_within_the_limit_are_saved_and_counted_in_health(tmp_path):
+    config = _config(turns=4)
+    one_failure = _partly_failing("mock/agent-3", lambda n: n == 0)
+    summary, _ = _run(config, tmp_path / "strict", factory=one_failure)
+    assert not summary.ok  # 1 of ~12 calls is over the default 5%
+
+    summary, _ = _run(config, tmp_path / "lenient", factory=one_failure, max_failure_rate=0.2)
+    assert summary.ok and summary.played == ["1_0"]
+    (game,) = _games(tmp_path / "lenient" / "smoke").values()
+    seat = next(s for s in game["health"]["seats"] if s["id"] == "mock-3")
+    assert seat["llm_failed"] == 1 and seat["llm_errors"] == 1 and seat["llm_calls"] >= 5
+    board = (tmp_path / "lenient" / "smoke" / LEADERBOARD_MD).read_text()
+    assert "1 LLM errors" in board and "seats with failures: mock-3." in board
+
+
+def test_judge_model_over_the_limit_is_not_saved(tmp_path):
+    factory = _partly_failing("mock/judge-fam-b", lambda n: n % 2 == 0)
+    summary, _ = _run(_config(), tmp_path, factory=factory)
+    (failure,) = summary.failures
+    assert "judge model mock/judge-fam-b (judge family fam-b): " in failure
+    assert _games(tmp_path / "smoke") == {}
+
+
+def test_max_failure_rate_must_be_a_share(tmp_path):
+    with pytest.raises(ValueError, match="max_failure_rate"):
+        _run(_config(), tmp_path, max_failure_rate=1.5)
     assert _games(tmp_path / "smoke") == {}
 
 

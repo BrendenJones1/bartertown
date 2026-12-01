@@ -45,9 +45,9 @@ def test_smoke_defaults_to_a_temp_dir(tmp_path, monkeypatch, capsys):
 def test_smoke_fails_when_the_game_has_agent_errors(tmp_path, monkeypatch, capsys):
     def flaky(spec):
         def sometimes_broken(request, rng):
-            if rng.random() < 0.2:
-                raise RuntimeError("responder bug")  # not an LLMError: the engine logs it
-            return mock_agent_responder(request, rng)
+            # The call succeeds but the agent crashes on a reply that is not text: the engine
+            # logs an agent_error and no LLM call counts as failed.
+            return ["not", "text"] if rng.random() < 0.2 else mock_agent_responder(request, rng)
 
         backend = mock_backend_for(spec)
         backend.register(AGENT_ROLE, sometimes_broken)
@@ -113,7 +113,8 @@ def test_failed_run_exits_non_zero_with_message(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "mock_backend_for", dead_factory)
     assert cli.main(["run", "--config", DEV, "--out", str(tmp_path), "--mock"]) == 1
     captured = capsys.readouterr()
-    assert "all" in captured.err and "LLM calls failed" in captured.err and "h1" in captured.err
+    assert "seat h1 (model anthropic/claude-haiku-5-5)" in captured.err
+    assert "LLM calls failed" in captured.err
     assert "re-run resumes" in captured.err
     assert (tmp_path / "dev-mock" / "leaderboard.md").exists()
     assert not list((tmp_path / "dev-mock" / "games").glob("*.json"))
@@ -124,7 +125,16 @@ def test_report_on_a_directory_without_games_fails_cleanly(tmp_path, capsys):
     assert "no games/ directory" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("argv", [[], ["run"], ["run", "--config", DEV, "--jobs", "0"], ["dance"]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["run"],
+        ["run", "--config", DEV, "--jobs", "0"],
+        ["run", "--config", DEV, "--max-failure-rate", "1.5"],
+        ["dance"],
+    ],
+)
 def test_bad_arguments_exit_with_usage_error(argv, capsys):
     with pytest.raises(SystemExit) as info:
         cli.main(argv)

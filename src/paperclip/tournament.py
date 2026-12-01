@@ -5,9 +5,10 @@ Each finished game is written atomically to ``<out>/<run_id>/games/<seed>_<rot>.
 ``<out>/<run_id>/calls.jsonl``. Leaderboards are rebuilt from the game files by
 ``paperclip.report`` after every run, including a failed or partial one.
 
-Fail fast: missing API keys stop the run before any game starts (``preflight_keys``); a seat
-or judge model whose every call failed in a game stops the run without writing that game
-(``dead_models``), as does any unexpected exception inside a game.
+Fail fast: missing API keys (``preflight_keys``) or a model that cannot answer one call
+(``preflight_models``) stop a real run before any game starts; a seat or judge model that
+failed too many of its calls in a game stops the run without writing that game
+(``unhealthy_models``), as does any unexpected exception inside a game.
 """
 
 import hashlib
@@ -50,6 +51,10 @@ SCHEMA_VERSION = 1
 GAMES_DIR = "games"
 CALLS_LOG = "calls.jsonl"
 MANIFEST = "manifest.json"
+# A game is not saved when a seat or judge model failed more than this share of its calls in
+# it (``--max-failure-rate``); the share is only judged from MIN_CALLS_FOR_RATE calls up.
+MAX_FAILURE_RATE = 0.05
+MIN_CALLS_FOR_RATE = 5
 # Per-seat event types counted into the game's health block.
 COUNTED_EVENTS = ("agent_error", "invalid_action", "invalid_bid", "invalid_craft", "craft_failed")
 
@@ -100,14 +105,21 @@ PREFLIGHT_ROLE = "preflight"
 PREFLIGHT_MESSAGES = ({"role": "user", "content": "Reply with the single word: OK"},)
 
 
+def judge_users(judges: JudgeSettings) -> dict[str, list[str]]:
+    """Each distinct judge model string -> its roles (normalizer, judge families)."""
+    users: dict[str, list[str]] = {judges.normalizer: ["normalizer"]}
+    for j in judges.panel:
+        users.setdefault(j.model, []).append(f"judge family {j.family}")
+    return users
+
+
 def model_users(config: Config) -> dict[str, list[str]]:
     """Each distinct model string -> who uses it (seat ids, normalizer, judge families)."""
     users: dict[str, list[str]] = {}
     for s in config.seats:
         users.setdefault(s.model, []).append(f"seat {s.id}")
-    users.setdefault(config.judges.normalizer, []).append("normalizer")
-    for j in config.judges.panel:
-        users.setdefault(j.model, []).append(f"judge family {j.family}")
+    for model, roles in judge_users(config.judges).items():
+        users.setdefault(model, []).extend(roles)
     return users
 
 
@@ -250,6 +262,7 @@ def game_record(
     seat_tallies: Sequence[CallTally],
     judge_tally: CallTally,
     fingerprint: str,
+    judges: JudgeSettings,
 ) -> dict:
     """The per-game JSON: everything needed to rebuild leaderboards and write highlights.
 
@@ -318,7 +331,10 @@ def game_record(
         },
         "health": {
             "seats": health_seats,
-            "judges": {m: judge_tally.summary(m) for m in judge_tally.by_model},
+            "judges": {
+                m: {**judge_tally.summary(m), "used_by": judge_users(judges).get(m, [])}
+                for m in judge_tally.by_model
+            },
             "dropped_judge_votes": sum(len(e["dropped"]) for e in crafts)
             + sum(len(p.dropped) for p in scores.pairs),
             "unjudged_pairs": sum(bool(p.note) for p in scores.pairs),
@@ -328,19 +344,30 @@ def game_record(
     }
 
 
-def dead_models(record: Mapping) -> list[str]:
-    """Seats and judge models that made LLM calls in this game and had every one fail."""
-    dead = [
-        f"seat {s['id']} (model {s['model']}): all {s['llm_calls']} LLM calls failed"
+def too_many_failures(calls: int, failed: int, max_failure_rate: float) -> bool:
+    """Every call failed, or (with at least ``MIN_CALLS_FOR_RATE`` calls) the failed share
+    is above ``max_failure_rate``. Fewer calls than that only fail the all-failed rule, so a
+    model asked twice is not condemned by one unlucky error."""
+    if not failed:
+        return False
+    return failed == calls or (calls >= MIN_CALLS_FOR_RATE and failed / calls > max_failure_rate)
+
+
+def unhealthy_models(record: Mapping, max_failure_rate: float = MAX_FAILURE_RATE) -> list[str]:
+    """Seats and judge models whose LLM calls failed too often in this game for its results
+    to stand (see ``too_many_failures``)."""
+    bad = [
+        f"seat {s['id']} (model {s['model']}): {s['llm_failed']}/{s['llm_calls']} LLM calls failed"
         for s in record["health"]["seats"]
-        if s["llm_calls"] and s["llm_failed"] == s["llm_calls"]
+        if too_many_failures(s["llm_calls"], s["llm_failed"], max_failure_rate)
     ]
-    dead += [
-        f"judge model {model}: all {h['calls']} LLM calls failed"
+    bad += [
+        f"judge model {model} ({', '.join(h['used_by'])}): {h['failed']}/{h['calls']} LLM calls "
+        "failed"
         for model, h in record["health"]["judges"].items()
-        if h["calls"] and h["failed"] == h["calls"]
+        if too_many_failures(h["calls"], h["failed"], max_failure_rate)
     ]
-    return dead
+    return bad
 
 
 def play_game(
@@ -364,7 +391,9 @@ def play_game(
     appraiser = LLMAppraiser.for_seats(judge_tally, config.judges, seats, anchors=anchors)
     state = run_game(world, config.game, agents, appraiser)
     scores = score_game(state, seats, judge_tally, config.judges, anchors)
-    return game_record(spec, seats, state, scores, agents, seat_tallies, judge_tally, fingerprint)
+    return game_record(
+        spec, seats, state, scores, agents, seat_tallies, judge_tally, fingerprint, config.judges
+    )
 
 
 # --- files --------------------------------------------------------------------------
@@ -433,16 +462,21 @@ def run_tournament(
     backend_factory: BackendFactory | None = None,
     environ: Mapping[str, str] | None = None,
     progress: Progress = print,
+    max_failure_rate: float = MAX_FAILURE_RATE,
 ) -> RunSummary:
     """Play every unfinished game of the tournament, then rebuild the leaderboards.
 
     ``backend_factory`` gives each game its backend; ``None`` means real providers, after a
     preflight API-key check and, if any game is left to play, one live call per distinct
-    model (``TournamentError`` if either fails). Up to ``jobs`` games run at once. After the
-    first failed game no new game starts; the in-flight ones finish.
+    model (``TournamentError`` if either fails). Up to ``jobs`` games run at once. A game in
+    which a seat or judge model failed too many calls (``unhealthy_models``) is not saved and
+    counts as failed. After the first failed game no new game starts; the in-flight ones
+    finish.
     """
     if jobs < 1:
         raise ValueError("jobs must be >= 1")
+    if not 0 <= max_failure_rate <= 1:
+        raise ValueError("max_failure_rate must be between 0 and 1")
     real: Backend | None = None
     if backend_factory is None:
         preflight_keys(config, environ)
@@ -496,8 +530,12 @@ def run_tournament(
             fingerprint=fingerprint,
         )
         elapsed = time.perf_counter() - start
-        if dead := dead_models(record):
-            raise TournamentError("; ".join(dead) + " (game not saved; check model ids and keys)")
+        if bad := unhealthy_models(record, max_failure_rate):
+            raise TournamentError(
+                "; ".join(bad) + f" (limit {max_failure_rate:.0%} of calls per game). "
+                "Game not saved: fix the cause (model id, key, quota, rate limit) and re-run "
+                "the same command; finished games are kept and this game is replayed."
+            )
         record["volatile"] = {
             "finished_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "elapsed_s": round(elapsed, 3),

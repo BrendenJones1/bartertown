@@ -15,6 +15,8 @@ from paperclip.report import LEADERBOARD_MD, ReportError, build_report
 from paperclip.tournament import (
     CALLS_LOG,
     GAMES_DIR,
+    MAX_FAILURE_RATE,
+    MIN_CALLS_FOR_RATE,
     RunSummary,
     TournamentError,
     calls_summary,
@@ -64,7 +66,16 @@ def _finish(summary: RunSummary) -> int:
     return 0
 
 
-def _run(config: Config, out: str, jobs: int, mock: bool) -> int:
+def _rate(text: str) -> float:
+    value = float(text)
+    if not 0 <= value <= 1:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return value
+
+
+def _run(
+    config: Config, out: str, jobs: int, mock: bool, max_failure_rate: float = MAX_FAILURE_RATE
+) -> int:
     try:
         summary = run_tournament(
             config,
@@ -72,6 +83,7 @@ def _run(config: Config, out: str, jobs: int, mock: bool) -> int:
             jobs=jobs,
             backend_factory=mock_backend_for if mock else None,
             progress=_progress,
+            max_failure_rate=max_failure_rate,
         )
     except (TournamentError, ReportError) as e:
         return _err(str(e))
@@ -87,7 +99,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         run_id = f"{config.tournament.run_id}-mock"
         tournament = config.tournament.model_copy(update={"run_id": run_id})
         config = config.model_copy(update={"tournament": tournament})
-    return _run(config, args.out, args.jobs, args.mock)
+    return _run(config, args.out, args.jobs, args.mock, args.max_failure_rate)
 
 
 def cmd_smoke(args: argparse.Namespace) -> int:
@@ -155,6 +167,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=_jobs,
         default=8,
         help="games played concurrently (default: 8; 1 = sequential)",
+    )
+    run.add_argument(
+        "--max-failure-rate",
+        type=_rate,
+        default=MAX_FAILURE_RATE,
+        metavar="RATE",
+        help="stop the run, without saving the game, when a seat or judge model fails more "
+        f"than this share of its calls in a game (default: {MAX_FAILURE_RATE}; judged from "
+        f"{MIN_CALLS_FOR_RATE} calls up; a model whose every call failed always stops it)",
     )
     run.add_argument(
         "--mock",
