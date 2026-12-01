@@ -1,0 +1,140 @@
+"""``paperclip`` CLI via ``main([...])``: no subprocesses, no network, no API keys."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from paperclip import cli
+from paperclip.agents.llm import AGENT_ROLE, mock_agent_responder
+from paperclip.llm.client import API_KEY_ENV_VARS, LLMError
+from paperclip.tournament import mock_backend_for
+
+ROOT = Path(__file__).resolve().parents[1]
+DEV = str(ROOT / "config" / "dev.yaml")
+
+
+def _game_files(run_dir: Path) -> dict[str, dict]:
+    return {p.name: json.loads(p.read_text()) for p in sorted((run_dir / "games").glob("*"))}
+
+
+def _without_volatile(games: dict[str, dict]) -> dict[str, dict]:
+    return {k: {f: v for f, v in g.items() if f != "volatile"} for k, g in games.items()}
+
+
+def test_smoke_passes_and_is_deterministic(tmp_path, capsys):
+    assert cli.main(["smoke", "--out", str(tmp_path / "a")]) == 0
+    out = capsys.readouterr().out
+    assert "Smoke run OK." in out and "## Satisfaction" in out and "## Impressiveness" in out
+    assert "agent_error=0" in out and "est. cost $0.00" in out
+    assert cli.main(["smoke", "--out", str(tmp_path / "b")]) == 0
+    a, b = (_game_files(tmp_path / d / "smoke") for d in "ab")
+    assert list(a) == ["1_0.json"]
+    assert _without_volatile(a) == _without_volatile(b)
+    leaderboards = [(tmp_path / d / "smoke" / "leaderboard.md").read_text() for d in "ab"]
+    assert leaderboards[0] == leaderboards[1]
+
+
+def test_smoke_defaults_to_a_temp_dir(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.tempfile, "mkdtemp", lambda prefix: str(tmp_path / "t"))
+    assert cli.main(["smoke"]) == 0
+    assert (tmp_path / "t" / "smoke" / "games" / "1_0.json").exists()
+    assert str(tmp_path / "t" / "smoke") in capsys.readouterr().out
+
+
+def test_smoke_fails_when_the_game_has_agent_errors(tmp_path, monkeypatch, capsys):
+    def flaky(spec):
+        def sometimes_broken(request, rng):
+            if rng.random() < 0.2:
+                raise RuntimeError("responder bug")  # not an LLMError: the engine logs it
+            return mock_agent_responder(request, rng)
+
+        backend = mock_backend_for(spec)
+        backend.register(AGENT_ROLE, sometimes_broken)
+        return backend
+
+    monkeypatch.setattr(cli, "mock_backend_for", flaky)
+    assert cli.main(["smoke", "--out", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "smoke run failed" in err and "agent_error event(s)" in err
+    assert "Traceback" not in err
+
+
+def test_run_without_keys_names_the_env_var_and_plays_nothing(tmp_path, monkeypatch, capsys):
+    for var in API_KEY_ENV_VARS.values():
+        monkeypatch.delenv(var, raising=False)
+    assert cli.main(["run", "--config", DEV, "--out", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "ANTHROPIC_API_KEY" in err and "no games were played" in err
+    assert "Traceback" not in err and not any(tmp_path.iterdir())
+
+
+def test_run_with_a_missing_or_invalid_config_is_a_clean_error(tmp_path, capsys):
+    assert cli.main(["run", "--config", str(tmp_path / "nope.yaml")]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("paperclip: error: cannot read config") and "Traceback" not in err
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("tournament: {run_id: x, seeds: []}\n")
+    assert cli.main(["run", "--config", str(bad)]) == 1
+    assert "invalid config" in capsys.readouterr().err
+
+
+def test_mock_run_resumes_and_report_rebuilds_identically(tmp_path, capsys):
+    args = ["run", "--config", DEV, "--out", str(tmp_path), "--mock", "--jobs", "2"]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    run_dir = tmp_path / "dev-mock"  # mock runs never share a directory with real runs
+    assert "[seed 1 rot 0] finished" in out and f"Results: {run_dir}" in out
+    assert not (tmp_path / "dev").exists()
+    games = _game_files(run_dir)
+    assert list(games) == ["1_0.json"]
+
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "1 skipped as already finished" in out and "started" not in out
+    assert _game_files(run_dir) == games
+
+    files = [(run_dir / f).read_text() for f in ("leaderboard.md", "leaderboard.csv")]
+    (run_dir / "leaderboard.md").unlink()
+    assert cli.main(["report", str(run_dir)]) == 0
+    assert "from 1/1 games" in capsys.readouterr().out
+    assert [(run_dir / f).read_text() for f in ("leaderboard.md", "leaderboard.csv")] == files
+
+
+def test_failed_run_exits_non_zero_with_message(tmp_path, monkeypatch, capsys):
+    def all_fail(request, rng):  # e.g. a wrong model id: every agent call fails
+        raise LLMError("404 model not found")
+
+    def dead_factory(spec):
+        backend = mock_backend_for(spec)
+        backend.register(AGENT_ROLE, all_fail)
+        return backend
+
+    monkeypatch.setattr(cli, "mock_backend_for", dead_factory)
+    assert cli.main(["run", "--config", DEV, "--out", str(tmp_path), "--mock"]) == 1
+    captured = capsys.readouterr()
+    assert "all" in captured.err and "LLM calls failed" in captured.err and "h1" in captured.err
+    assert "re-run resumes" in captured.err
+    assert (tmp_path / "dev-mock" / "leaderboard.md").exists()
+    assert not list((tmp_path / "dev-mock" / "games").glob("*.json"))
+
+
+def test_report_on_a_directory_without_games_fails_cleanly(tmp_path, capsys):
+    assert cli.main(["report", str(tmp_path)]) == 1
+    assert "no games/ directory" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [[], ["run"], ["run", "--config", DEV, "--jobs", "0"], ["dance"]])
+def test_bad_arguments_exit_with_usage_error(argv, capsys):
+    with pytest.raises(SystemExit) as info:
+        cli.main(argv)
+    assert info.value.code == 2
+    assert "usage: paperclip" in capsys.readouterr().err
+
+
+def test_help_lists_the_three_commands(capsys):
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--help"])
+    assert info.value.code == 0
+    out = capsys.readouterr().out
+    assert all(cmd in out for cmd in ("run", "smoke", "report"))

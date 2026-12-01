@@ -21,4 +21,10 @@ uv run pytest -q
 uv run paperclip smoke                               # mock agents, no API keys
 uv run paperclip run --config config/dev.yaml        # all-Haiku table, cheap
 uv run paperclip run --config config/tournament.yaml # full 24-game tournament
+uv run paperclip report results/main-v1              # rebuild leaderboards from game files
 ```
+
+`run` writes `results/<run_id>/` (`games/<seed>_<rot>.json`, `calls.jsonl`, `leaderboard.md`,
+`leaderboard.csv`) and resumes: re-running skips finished games. It checks API keys before
+playing, plays `--jobs` games at once (default 8), and `--mock` tries a config end to end on
+the mock provider (no keys, no cost; results go to `results/<run_id>-mock/`).
