@@ -227,6 +227,43 @@ def test_invalid_bid_alone_means_everyone_passed():
     assert state.auction_results[0].winner is None
 
 
+def test_item_won_with_on_lot_one_is_gone_when_bid_again_on_lot_two():
+    w = _world()
+    lot1, lot2 = w.reserve[:2]
+    x, y = w.inventories[0][0], w.inventories[1][0]
+    state = new_game(w, GAME)  # two lots per turn
+    state.turn = 1
+    agents = _agents(
+        s0=ScriptedAgent(bids=[_bid(x), _bid(x)]),  # wins lot 1 with x, then bids x again
+        s1=ScriptedAgent(bids=[_bid(), _bid(y)]),  # passes on lot 1, bids y on lot 2
+    )
+    auction_phase(state, agents)
+
+    first, second = state.auction_results
+    assert (first.lot.id, first.winner) == (lot1, 0) and [r.id for r in first.winning_bid] == [x]
+    # Seat 0 no longer owns x (it was recycled), so the second bid is an invalid pass...
+    [bad] = [e for e in state.events if e["type"] == "invalid_bid"]
+    assert (bad["seat"], bad["lot"], bad["items"]) == (0, lot2, [x])
+    [notice] = state.history[0]
+    assert isinstance(notice, Notice) and "invalid" in notice.text
+    # ...so seat 1's bid wins lot 2 unopposed.
+    assert (second.lot.id, second.winner) == (lot2, 1)
+    assert _auctions(state)[1]["bids"] == {"1": [y]}
+    assert x in state.reserve and x not in state.inventories[0]
+    assert lot1 in state.inventories[0] and lot2 in state.inventories[1]
+    assert _held(state) == _held(new_game(w, GAME))
+
+
+def test_bidding_a_won_with_item_again_alone_leaves_lot_two_unsold():
+    w = _world()
+    x = w.inventories[0][0]
+    state = new_game(w, GAME)
+    state.turn = 1
+    auction_phase(state, _agents(s0=ScriptedAgent(bids=[_bid(x), _bid(x)])))
+    assert [r.winner for r in state.auction_results] == [0, None]
+    assert [e["type"] for e in state.events] == ["auction", "invalid_bid", "auction"]
+
+
 def test_invalid_bid_feedback_does_not_reveal_unseen_items():
     w = _world()
     ghost, hidden, other = "no-such-item", w.reserve[5], w.inventories[1][0]
