@@ -373,6 +373,8 @@ def _craft(state: GameState, seat: int, proposal: CraftProposal, appraiser: Appr
         name=item.name,
         category=item.category,
         description=item.description,
+        proposed_name=proposal.name,
+        proposed_description=proposal.description,
         panel_median=appraisal.value,
         scores=dict(appraisal.scores),
         dropped=dict(appraisal.dropped),

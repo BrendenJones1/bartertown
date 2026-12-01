@@ -65,6 +65,7 @@ def test_inputs_destroyed_and_output_owned_with_lineage():
     assert new.id == "crafted-t1-s2" and new.crafted and new.crafted_by == 2
     assert new.lineage == tuple(inputs)
     assert (new.name, new.category) == ("Desk lamp kit", w.items[inputs[0]].category)
+    assert event["proposed_name"] == "Desk lamp kit"  # hidden log keeps the agent's own text
     assert state.inventories[2] == [i for i in w.inventories[2] if i not in inputs] + [new.id]
     # Conservation: the inputs left play, exactly one item entered it.
     start = Counter([i for inv in w.inventories for i in inv] + list(w.reserve))
