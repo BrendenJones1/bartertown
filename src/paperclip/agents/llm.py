@@ -25,8 +25,6 @@ MAX_ECHO_CHARS = 2000  # cap on a bad reply quoted back in the retry, to bound t
 
 _DECODER = json.JSONDecoder()
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
-
-
 _NOTHING = object()
 
 
