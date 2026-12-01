@@ -46,6 +46,8 @@ How to act
 and nothing else. A reply that is not a valid action counts as a pass."""
 
 STATE_HEADER = "Game state (JSON):"
+# Identical for every seat and only ever appended to: rendered first, for prefix caching.
+PUBLIC_SECTIONS = ("news", "auction_results", "trade_ticker")
 
 _MSG = f"optional, at most {MAX_TEXT_CHARS} characters"
 
@@ -85,15 +87,20 @@ def _task(obs: Observation) -> str:
 
 
 def render_state(obs: Observation) -> str:
-    """The observation as one compact JSON line (nulls dropped)."""
+    """The observation as one compact JSON line (nulls dropped).
+
+    The public, append-only sections come first so prompts for every seat share a long
+    prefix that providers can cache; per-seat and per-call fields follow.
+    """
     data = obs.model_dump(mode="json", exclude_none=True)
+    data = {**{k: data.pop(k) for k in PUBLIC_SECTIONS}, **data}
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
 def user_prompt(obs: Observation) -> str:
     return (
-        f"Turn {obs.turn} of {obs.total_turns}. You are seat {obs.seat}.\n"
         f"{STATE_HEADER}\n{render_state(obs)}\n\n"
+        f"Turn {obs.turn} of {obs.total_turns}. You are seat {obs.seat}.\n"
         f"Task: {_task(obs)}\n"
         f"Reply format: {ACTION_FORMATS[obs.phase]}\n"
         f"To pass, reply: {PASS_REPLIES[obs.phase]}"

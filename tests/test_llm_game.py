@@ -13,7 +13,14 @@ from paperclip.agents.llm import (
     mock_agent_responder,
     parse_reply,
 )
-from paperclip.agents.prompts import build_messages, retry_prompt
+from paperclip.agents.prompts import (
+    PUBLIC_SECTIONS,
+    STATE_HEADER,
+    build_messages,
+    parse_state,
+    retry_prompt,
+    user_prompt,
+)
 from paperclip.config import load_config
 from paperclip.engine import new_game, run_game
 from paperclip.llm.client import LLMClient, LLMRequest
@@ -57,6 +64,23 @@ def test_mock_llm_game_is_deterministic():
     _, a, _ = _mock_game()
     _, b, _ = _mock_game()
     assert a.events == b.events and a.inventories == b.inventories
+
+
+def test_prompts_for_different_seats_share_the_public_sections_as_a_prefix():
+    _, state, _ = _mock_game()  # through turn 5, when the first trend shock fires
+    obs = [
+        build_observation(state, 0, Phase.TRADE_OFFER, trade_round=1),
+        build_observation(state, 5, Phase.AUCTION_BID, auction_lot=lot_view(state, "skydiving")),
+    ]
+    prompts = [user_prompt(o) for o in obs]
+    public = obs[0].model_dump(mode="json", include=set(PUBLIC_SECTIONS))
+    assert all(public[k] for k in PUBLIC_SECTIONS)  # a mid-game state, nothing empty
+    body = json.dumps({k: public[k] for k in PUBLIC_SECTIONS}, separators=(",", ":"))
+    prefix = f"{STATE_HEADER}\n{body[:-1]},"
+    assert all(p.startswith(prefix) for p in prompts)
+    for o, p in zip(obs, prompts, strict=True):  # reordered only: same fields and content
+        assert list(parse_state(p))[:3] == list(PUBLIC_SECTIONS)
+        assert parse_state(p) == o.model_dump(mode="json", exclude_none=True)
 
 
 def test_mock_responder_reads_state_through_a_retry():
