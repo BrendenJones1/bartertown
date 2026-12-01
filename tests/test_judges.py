@@ -14,7 +14,6 @@ from paperclip.config import JudgeSettings, PanelJudge, load_config
 from paperclip.engine import craft_phase, new_game
 from paperclip.judges import (
     CRAFTING_JUDGE_ROLE,
-    DEFAULT_MAX_TOKENS,
     ITEM_HEADER,
     NORMALIZER_ROLE,
     JudgeReplyError,
@@ -347,8 +346,7 @@ def test_unexpected_exceptions_drop_the_judge_instead_of_crashing():
 def test_normalizer_and_judge_calls_are_token_bounded_and_overridable():
     backend = PanelBackend({"p/b": _score(5)})
     _appraiser(backend, _judges("a", "b"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
-    assert {r.max_tokens for r in backend.requests} == {DEFAULT_MAX_TOKENS}
-    assert 0 < DEFAULT_MAX_TOKENS <= 4096
+    assert {r.max_tokens for r in backend.requests} == {None}  # uncapped: reasoning models
     backend = PanelBackend({"p/b": _score(5)})
     client = LLMClient(backend, max_retries=0, sleep=lambda s: None)
     LLMAppraiser(client, _judges("a", "b"), ["a"], max_tokens=77).appraise(PROPOSAL, INPUTS, 0)

@@ -146,7 +146,25 @@ def test_every_judge_is_asked_the_pair_in_both_orders_at_temperature_zero():
     assert sorted(backend.asked()) == [(0, 1)] * 3 + [(1, 0)] * 3
     assert {(r.role, r.temperature) for r in backend.requests} == {(FINAL_JUDGE_ROLE, 0)}
     assert {r.model for r in backend.requests} == {"p/a", "p/b", "p/c"}
-    assert all(r.max_tokens for r in backend.requests)
+    assert {r.max_tokens for r in backend.requests} == {None}  # uncapped by default
+
+
+def test_an_explicit_max_tokens_is_passed_through_to_every_judge_call():
+    backend = PlanBackend(prefers_lower)
+    judge_pair(
+        _client(backend), _judges("a", "b"), ["x", "y"], _synthetic(), 0, 1, ANCHORS, max_tokens=99
+    )
+    assert {r.max_tokens for r in backend.requests} == {99} and len(backend.requests) == 4
+    seen = []
+
+    class Backend:
+        def complete(self, request):
+            seen.append(request.max_tokens)
+            return BackendResponse(text=_reply("A"))
+
+    seats = [s.model_copy(update={"family": "x"}) for s in CONFIG.seats]
+    score_game(_state(), seats, _client(Backend()), _judges("a", "b"), max_tokens=55)
+    assert len(seen) == 28 * 2 * 2 and set(seen) == {55}
 
 
 def _votes_plan(votes):

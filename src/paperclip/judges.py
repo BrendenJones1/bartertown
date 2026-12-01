@@ -35,9 +35,9 @@ ITEM_HEADER = "Item (JSON):"
 FINAL_JUDGE_ROLE = "final_judge"
 INVENTORY_A_HEADER = "Inventory A (JSON):"
 INVENTORY_B_HEADER = "Inventory B (JSON):"
-# Output cap for every normalizer and judge call; the replies are one short JSON object.
-# Overridable per appraiser / per call (None = unbounded).
-DEFAULT_MAX_TOKENS = 1024
+# Normalizer and judge calls are uncapped by default (``max_tokens=None``, like ``LLMAgent``):
+# reasoning models count hidden reasoning against the cap and would return empty replies.
+# Every ``max_tokens`` parameter below can still set one.
 
 Messages = list[dict[str, str]]
 
@@ -102,7 +102,7 @@ def ask_panel[T](
     role: str,
     temperature: float,
     parse: Callable[[str], T],
-    max_tokens: int | None = DEFAULT_MAX_TOKENS,
+    max_tokens: int | None = None,
 ) -> tuple[dict[str, T], dict[str, str]]:
     """Ask every judge the same question, in panel order.
 
@@ -236,7 +236,7 @@ class LLMAppraiser:
         seat_families: Sequence[str],
         anchors: Sequence[Anchor] | None = None,
         *,
-        max_tokens: int | None = DEFAULT_MAX_TOKENS,
+        max_tokens: int | None = None,
     ) -> None:
         self.client = client
         self.judges = judges
@@ -379,7 +379,7 @@ def judge_pair(
     b: int,
     anchors: Sequence[Anchor],
     *,
-    max_tokens: int | None = DEFAULT_MAX_TOKENS,
+    max_tokens: int | None = None,
 ) -> PairResult:
     """Panel verdict on seats ``a`` < ``b``.
 
@@ -421,7 +421,7 @@ def score_game(
     judges: JudgeSettings,
     anchors: Sequence[Anchor] | None = None,
     *,
-    max_tokens: int | None = DEFAULT_MAX_TOKENS,
+    max_tokens: int | None = None,
 ) -> GameScores:
     """End-of-game scoring (§5.5): satisfaction plus the pairwise impressiveness panel.
 
