@@ -31,6 +31,8 @@ from paperclip.observation import (
 from paperclip.rng import rng_for
 from paperclip.world import Item, World
 
+ERROR_MESSAGE_CHARS = 300  # longest agent exception message kept in the event log
+
 
 @dataclass
 class GameState:
@@ -215,9 +217,24 @@ def trade_phase(state: GameState, agents: Sequence[Agent]) -> None:
 
 
 def _act(state: GameState, agents: Sequence[Agent], seat: int, phase: Phase, rnd: int | None, **kw):
-    """Ask ``seat`` to act; a malformed action is logged, reported to it, and becomes a pass."""
+    """Ask ``seat`` to act; a malformed action is logged, reported to it, and becomes a pass.
+
+    An agent that raises is logged as ``agent_error`` and also becomes a pass. Only
+    ``Exception`` is caught, so KeyboardInterrupt and SystemExit still stop a run.
+    """
     obs = build_observation(state, seat, phase, trade_round=rnd, **kw)
-    raw = agents[seat].act(obs, phase)
+    try:
+        raw = agents[seat].act(obs, phase)
+    except Exception as e:
+        state.log(
+            "agent_error",
+            round=rnd,
+            seat=seat,
+            phase=str(phase),
+            error_type=type(e).__name__,
+            message=str(e)[:ERROR_MESSAGE_CHARS],
+        )
+        return DEFAULTS[phase]
     try:
         return parse_action(phase, raw)
     except ActionError as e:

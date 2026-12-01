@@ -10,7 +10,7 @@ import pytest
 from paperclip.actions import Phase
 from paperclip.agents.scripted import RandomTrader, ScriptedAgent
 from paperclip.config import load_config
-from paperclip.engine import new_game, run_game, run_turn, trade_order
+from paperclip.engine import ERROR_MESSAGE_CHARS, new_game, run_game, run_turn, trade_order
 from paperclip.observation import NewsItem, Notice, OfferRecord, build_observation
 from paperclip.world import TrendShock, generate_world
 
@@ -240,6 +240,61 @@ def test_malformed_response_is_logged_and_treated_as_reject():
     assert [e["phase"] for e in state.events if e["type"] == "invalid_action"] == ["trade_response"]
     assert [e["outcome"] for e in _offers(state)] == ["rejected"]
     assert state.inventories == [list(inv) for inv in w.inventories]
+
+
+# --- agent exceptions --------------------------------------------------------
+
+
+class Raiser(RandomTrader):
+    """A trader that raises ``error`` in the given phases and plays normally otherwise."""
+
+    def __init__(self, seed, seat, phases, error=None):
+        super().__init__(seed, seat)
+        self.phases, self.error = set(phases), error or RuntimeError("boom " + "x" * 1000)
+
+    def act(self, observation, phase):
+        if phase in self.phases:
+            raise self.error
+        return super().act(observation, phase)
+
+
+def _game_with_raiser(phases, seat=3, error=None):
+    agents = [RandomTrader(SEED, i) for i in range(N)]
+    agents[seat] = Raiser(SEED, seat, phases, error)
+    return run_game(_world(), GAME, agents)
+
+
+@pytest.mark.parametrize("phase", list(Phase))
+def test_agent_exception_is_logged_and_treated_as_pass(phase):
+    state = _game_with_raiser([phase])
+    assert state.turn == GAME.turns
+    errors = [e for e in state.events if e["type"] == "agent_error"]
+    assert errors and {(e["seat"], e["phase"]) for e in errors} == {(3, str(phase))}
+    assert all(
+        e["error_type"] == "RuntimeError" and e["message"].startswith("boom") for e in errors
+    )
+    assert all(0 < len(e["message"]) <= ERROR_MESSAGE_CHARS for e in errors)  # truncated
+    # Treated as the phase's pass: seat 3 never offers / accepts / bids in that phase.
+    if phase is Phase.TRADE_OFFER:
+        assert not [e for e in _offers(state) if e["from_seat"] == 3]
+    elif phase is Phase.TRADE_RESPONSE:
+        assert not [e for e in _offers(state) if e["to_seat"] == 3 and e["outcome"] == "accepted"]
+        assert any(e["to_seat"] == 3 and e["outcome"] == "rejected" for e in _offers(state))
+    else:
+        assert not [e for e in state.events if e["type"] == "auction" and "3" in e["bids"]]
+    assert _game_with_raiser([phase]).events == state.events  # deterministic
+
+
+def test_agent_raising_in_every_phase_still_completes_deterministically():
+    a, b = _game_with_raiser(list(Phase)), _game_with_raiser(list(Phase))
+    assert a.events == b.events and a.turn == GAME.turns
+    assert {e["phase"] for e in a.events if e["type"] == "agent_error"} == {str(p) for p in Phase}
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(1)])
+def test_base_exceptions_are_not_swallowed(error):
+    with pytest.raises(type(error)):
+        _game_with_raiser([Phase.TRADE_OFFER], error=error)
 
 
 # --- news / trend shocks -----------------------------------------------------
