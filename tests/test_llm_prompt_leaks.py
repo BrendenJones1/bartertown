@@ -6,6 +6,7 @@ distinctive number, records every message sent for each seat, and checks none of
 forbidden numbers appears in it.
 """
 
+import json
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -13,16 +14,16 @@ from pathlib import Path
 from paperclip.actions import Phase
 from paperclip.agents.llm import LLMAgent, mock_agent_backend
 from paperclip.agents.prompts import parse_state
-from paperclip.appraisal import FixedAppraiser
 from paperclip.config import load_config
 from paperclip.engine import run_game
+from paperclip.judges import CRAFTING_JUDGE_ROLE, LLMAppraiser, register_mock_judges
 from paperclip.llm.client import LLMClient
+from paperclip.llm.mock import MockBackend
 from paperclip.world import CATEGORIES, TrendShock, generate_world, load_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
-GAME = load_config(ROOT / "config" / "tournament.yaml").game.model_copy(
-    update={"turns": 5, "starting_value_ceiling": 1e9}
-)
+CONFIG = load_config(ROOT / "config" / "tournament.yaml")
+GAME = CONFIG.game.model_copy(update={"turns": 5, "starting_value_ceiling": 1e9})
 N = 8
 SEED = 101
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
@@ -82,9 +83,15 @@ def _craft_values(state):
     return values
 
 
+def _distinctive_judge(request, rng):
+    # 40013.371 + ..., distinctive and always under the cap (inputs are worth 30011+ each).
+    return json.dumps({"score": round(40013.371 + 997 * rng.random(), 3), "justification": "ok"})
+
+
 def _appraiser():
-    # 40013.37 + ..., distinctive and always under the cap (inputs are worth 30011+ each).
-    return FixedAppraiser(lambda proposal: 40013.37 + 41 * len(proposal.items))
+    backend = register_mock_judges(MockBackend(seed=5))
+    backend.register(CRAFTING_JUDGE_ROLE, _distinctive_judge)
+    return LLMAppraiser.for_seats(LLMClient(backend), CONFIG.judges, CONFIG.seats)
 
 
 def test_no_values_foreign_preferences_or_trend_multipliers_in_any_prompt():
