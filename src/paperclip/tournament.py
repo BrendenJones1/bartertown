@@ -283,6 +283,7 @@ def game_record(
     ``items`` covers every item instance ever in the game (dealt, reserve, crafted, destroyed)
     with its catalog value, final value and final holder (seat, "reserve", or null if crafted
     away). ``events`` is the full hidden engine log. Only ``volatile`` varies between runs.
+    The runner adds ``mock`` (true when played on the mock provider) before saving.
     """
     events = state.events
     per_seat = [Counter() for _ in seats]
@@ -513,6 +514,7 @@ def run_tournament(
             "config_fingerprint": fingerprint,
             "seats": [s.model_dump(mode="json") for s in config.seats],
             "games": [s.key for s in specs],
+            "mock": real is None,  # not real model results: the report says so on top
         },
     )
 
@@ -555,6 +557,7 @@ def run_tournament(
                 "Game not saved: fix the cause (model id, key, quota, rate limit) and re-run "
                 "the same command; finished games are kept and this game is replayed."
             )
+        record["mock"] = real is None
         record["volatile"] = {
             "finished_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "elapsed_s": round(elapsed, 3),

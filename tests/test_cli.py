@@ -98,6 +98,9 @@ def test_mock_run_resumes_and_report_rebuilds_identically(tmp_path, capsys):
     assert _game_files(run_dir) == games
 
     files = [(run_dir / f).read_text() for f in ("leaderboard.md", "leaderboard.csv")]
+    assert "> **MOCK RUN — not real model results.**" in files[0].splitlines()[2]
+    assert json.loads((run_dir / "manifest.json").read_text())["mock"] is True
+    assert games["1_0.json"]["mock"] is True
     (run_dir / "leaderboard.md").unlink()
     assert cli.main(["report", str(run_dir)]) == 0
     assert "from 1/1 games" in capsys.readouterr().out

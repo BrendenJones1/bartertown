@@ -529,6 +529,10 @@ def test_preflight_pings_each_distinct_model_once_then_the_run_proceeds(tmp_path
     seat_ping = next(r for r in pings if r.model == "mock/agent-1")
     assert seat_ping.temperature == config.game.agent_temperature
     assert any("checking 13 models" in line for line in lines)
+    run_dir = tmp_path / "smoke"  # real provider path: not labelled as a mock run
+    assert json.loads((run_dir / MANIFEST).read_text())["mock"] is False
+    assert all(g["mock"] is False for g in _games(run_dir).values())
+    assert "MOCK RUN" not in (run_dir / LEADERBOARD_MD).read_text()
 
     provider.requests = []
     summary, _ = _real_run(config, tmp_path)  # nothing left to play: no ping, no cost

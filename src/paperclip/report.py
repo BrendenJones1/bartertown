@@ -20,6 +20,7 @@ GAMES_DIR = "games"
 MANIFEST = "manifest.json"
 LEADERBOARD_MD = "leaderboard.md"
 LEADERBOARD_CSV = "leaderboard.csv"
+MOCK_BANNER = "MOCK RUN — not real model results."
 
 
 class ReportError(Exception):
@@ -55,6 +56,7 @@ class Leaderboard:
     dropped_judge_votes: int
     seats_with_failures: list[str]
     warnings: list[str] = field(default_factory=list)  # files skipped or ignored
+    mock: bool = False  # played on the mock provider, not real models
 
     @property
     def partial(self) -> bool:
@@ -180,6 +182,7 @@ def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Lead
     expected = len((manifest or {}).get("games", [])) or len(games)
     return Leaderboard(
         run_id=(manifest or {}).get("run_id", ""),
+        mock=bool((manifest or {}).get("mock")) or any(g.get("mock") for g in games),
         rows=rows,
         games_finished=len(games),
         games_expected=max(expected, len(games)),
@@ -210,6 +213,12 @@ def _fmt(value: float | None, spec: str) -> str:
 def render_markdown(board: Leaderboard) -> str:
     title = f"# Leaderboard: {board.run_id}" if board.run_id else "# Leaderboard"
     lines = [title, ""]
+    if board.mock:
+        lines += [
+            f"> **{MOCK_BANNER}** Every agent and judge was the deterministic mock provider; "
+            "these numbers say nothing about the models named below.",
+            "",
+        ]
     if board.partial:
         lines += [
             f"> **PARTIAL RESULTS: {board.games_finished} of {board.games_expected} games "

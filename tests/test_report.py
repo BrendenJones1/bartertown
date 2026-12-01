@@ -130,6 +130,16 @@ def test_partial_run_is_labelled_and_boards_are_sorted_by_primary_metric():
     assert aggregate([G1, G2]).games_expected == 2  # no manifest: what is on disk
 
 
+def test_mock_runs_carry_a_banner_at_the_top():
+    assert "MOCK RUN" not in render_markdown(aggregate([G1, G2], MANIFEST))
+    for board in (
+        aggregate([G1, G2], {**MANIFEST, "mock": True}),
+        aggregate([G1, {**G2, "mock": True}], {k: v for k, v in MANIFEST.items() if k != "seats"}),
+    ):
+        head = render_markdown(board).splitlines()[:3]
+        assert head[2].startswith("> **MOCK RUN — not real model results.**")
+
+
 def test_seat_without_games_is_listed_last_with_empty_metrics():
     manifest = {
         **MANIFEST,
