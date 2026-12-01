@@ -14,6 +14,7 @@ from paperclip.config import JudgeSettings, PanelJudge, load_config
 from paperclip.engine import craft_phase, new_game
 from paperclip.judges import (
     CRAFTING_JUDGE_ROLE,
+    DEFAULT_MAX_TOKENS,
     ITEM_HEADER,
     NORMALIZER_ROLE,
     JudgeReplyError,
@@ -321,3 +322,34 @@ def test_judges_and_appraisal_do_not_import_litellm():
 
     code = "import sys, paperclip.judges, paperclip.appraisal; sys.exit('litellm' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+# --- panel robustness ------------------------------------------------------------------
+
+
+def test_huge_integer_score_is_a_bad_reply_not_a_crash():
+    with pytest.raises(JudgeReplyError, match="too large"):
+        parse_score('{"score": ' + "9" * 400 + ', "justification": "x"}')
+
+
+def test_unexpected_exceptions_drop_the_judge_instead_of_crashing():
+    judges = _judges("a", "b", "c", "d")
+    huge = '{"score": ' + "9" * 400 + ', "justification": "x"}'
+    # KeyError stands in for an unexpected response shape.
+    backend = PanelBackend(
+        {"p/a": huge, "p/b": KeyError("choices"), "p/c": _score(5), "p/d": _score(9)}
+    )
+    appraisal = _appraiser(backend, judges, ["z"]).appraise(PROPOSAL, INPUTS, 0)
+    assert appraisal.value == 7.0 and set(appraisal.dropped) == {"a", "b"}
+    assert appraisal.dropped["b"] == "error: KeyError"
+
+
+def test_normalizer_and_judge_calls_are_token_bounded_and_overridable():
+    backend = PanelBackend({"p/b": _score(5)})
+    _appraiser(backend, _judges("a", "b"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    assert {r.max_tokens for r in backend.requests} == {DEFAULT_MAX_TOKENS}
+    assert 0 < DEFAULT_MAX_TOKENS <= 4096
+    backend = PanelBackend({"p/b": _score(5)})
+    client = LLMClient(backend, max_retries=0, sleep=lambda s: None)
+    LLMAppraiser(client, _judges("a", "b"), ["a"], max_tokens=77).appraise(PROPOSAL, INPUTS, 0)
+    assert {r.max_tokens for r in backend.requests} == {77}

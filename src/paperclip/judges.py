@@ -26,6 +26,9 @@ NORMALIZER_ROLE = "normalizer"
 CRAFTING_JUDGE_ROLE = "crafting_judge"
 PROPOSAL_HEADER = "Proposal (JSON):"
 ITEM_HEADER = "Item (JSON):"
+# Output cap for every normalizer and judge call; the replies are one short JSON object.
+# Overridable per appraiser / per call (None = unbounded).
+DEFAULT_MAX_TOKENS = 1024
 
 Messages = list[dict[str, str]]
 
@@ -73,9 +76,13 @@ def parse_score(text: str) -> float:
     score = reply["score"]
     if isinstance(score, bool) or not isinstance(score, int | float):
         raise JudgeReplyError("score is not a number")
-    if not (math.isfinite(score) and score > 0):
+    try:  # an absurdly large integer cannot be converted to a float
+        value = float(score)
+    except OverflowError as e:
+        raise JudgeReplyError("score is too large") from e
+    if not (math.isfinite(value) and value > 0):
         raise JudgeReplyError("score must be a positive number")
-    return float(score)
+    return value
 
 
 def ask_panel[T](
@@ -86,12 +93,13 @@ def ask_panel[T](
     role: str,
     temperature: float,
     parse: Callable[[str], T],
-    max_tokens: int | None = None,
+    max_tokens: int | None = DEFAULT_MAX_TOKENS,
 ) -> tuple[dict[str, T], dict[str, str]]:
     """Ask every judge the same question, in panel order.
 
-    Returns (family -> parsed answer, family -> why that judge was dropped). A provider error
-    or a reply ``parse`` rejects drops the judge; a missing API key propagates.
+    Returns (family -> parsed answer, family -> why that judge was dropped). A provider error,
+    a reply ``parse`` rejects, or any other ordinary exception (an unexpected response shape)
+    drops the judge and never crashes the game; a missing API key propagates.
     """
     answers: dict[str, T] = {}
     dropped: dict[str, str] = {}
@@ -107,6 +115,8 @@ def ask_panel[T](
             dropped[judge.family] = f"call failed: {type(e).__name__}"
         except JudgeReplyError as e:
             dropped[judge.family] = f"bad reply: {e}"
+        except Exception as e:  # one judge's surprise must not end the game
+            dropped[judge.family] = f"error: {type(e).__name__}"
     return answers, dropped
 
 
@@ -217,7 +227,7 @@ class LLMAppraiser:
         seat_families: Sequence[str],
         anchors: Sequence[Anchor] | None = None,
         *,
-        max_tokens: int | None = None,
+        max_tokens: int | None = DEFAULT_MAX_TOKENS,
     ) -> None:
         self.client = client
         self.judges = judges
@@ -246,6 +256,8 @@ class LLMAppraiser:
             raise AppraisalError(f"normalizer call failed: {type(e).__name__}") from e
         except JudgeReplyError as e:
             raise AppraisalError(f"normalizer reply invalid: {e}") from e
+        except Exception as e:  # e.g. an unexpected response shape
+            raise AppraisalError(f"normalizer failed: {type(e).__name__}") from e
 
     def appraise(self, proposal: CraftProposal, inputs: Sequence[OwnItem], seat: int) -> Appraisal:
         name, description, category = self.normalize(proposal, inputs)
