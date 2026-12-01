@@ -7,6 +7,7 @@ seat counters and its own preference multipliers.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -123,6 +124,18 @@ def item_ref(state: GameState, item_id: str) -> ItemRef:
     if item is None:
         return ItemRef(id=item_id, name="unknown item", category="unknown")
     return ItemRef(id=item.id, name=item.name, category=item.category)
+
+
+def visible_item_ref(state: GameState, item_id: str, seats: Sequence[int]) -> ItemRef:
+    """``item_id``'s public facts if one of ``seats`` holds it right now, else a bare id.
+
+    Used for offers an agent composes itself: an id it names that is nonexistent, in the hidden
+    reserve or held by a third seat must not echo that item's name or category back.
+    """
+    held = any(0 <= s < state.num_seats and item_id in state.inventories[s] for s in seats)
+    if held:
+        return item_ref(state, item_id)
+    return ItemRef(id=item_id, name="unknown item", category="unknown")
 
 
 def lot_view(state: GameState, item_id: str) -> LotView:

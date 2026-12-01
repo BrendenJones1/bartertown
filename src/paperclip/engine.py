@@ -26,6 +26,7 @@ from paperclip.observation import (
     build_observation,
     item_ref,
     lot_view,
+    visible_item_ref,
 )
 from paperclip.rng import rng_for
 from paperclip.world import Item, World
@@ -191,18 +192,19 @@ def trade_order(turn: int, num_seats: int) -> list[int]:
 
 
 def offer_problem(state: GameState, seat: int, offer: Offer) -> str | None:
-    """Why ``seat`` cannot make ``offer`` right now, or None if it is executable."""
+    """Why ``seat`` cannot make ``offer`` right now, or None if it is executable.
+
+    An id that does not exist, sits in the hidden reserve, or is held by a third seat gets the
+    same answer, so the feedback reveals nothing about items the seat cannot see.
+    """
     if not 0 <= offer.to < state.num_seats:
         return f"there is no seat {offer.to}"
     if offer.to == seat:
         return "you cannot trade with yourself"
     for side, owner in ((offer.give, seat), (offer.want, offer.to)):
         for item_id in side:
-            if item_id not in state.items:
-                return f"unknown item {item_id!r}"
             if item_id not in state.inventories[owner]:
-                who = "you do" if owner == seat else f"seat {owner} does"
-                return f"{who} not own {item_id!r}"
+                return f"{item_id[:40]!r} is not currently held by the seat that would give it"
     return None
 
 
@@ -235,8 +237,8 @@ def _trade_turn(state: GameState, agents: Sequence[Agent], seat: int, rnd: int) 
         round=rnd,
         from_seat=seat,
         to_seat=offer.to,
-        give=[item_ref(state, i) for i in offer.give],
-        want=[item_ref(state, i) for i in offer.want],
+        give=[visible_item_ref(state, i, (seat, offer.to)) for i in offer.give],
+        want=[visible_item_ref(state, i, (seat, offer.to)) for i in offer.want],
         message=offer.message,
     )
     # Offers resolve one at a time and execute immediately on acceptance, so this check runs
