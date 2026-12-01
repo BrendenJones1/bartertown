@@ -6,6 +6,7 @@ Every game here runs on the mock provider: no network, no API keys.
 import itertools
 import json
 import math
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -419,6 +420,45 @@ def test_crash_inside_a_game_stops_scheduling_and_keeps_finished_games(tmp_path,
     monkeypatch.setattr(tournament, "run_game", real)
     summary, _ = _run(_config(seeds=(1, 2, 3)), tmp_path)  # resume after the fix
     assert summary.ok and summary.skipped == ["1_0"] and summary.played == ["2_0", "3_0"]
+
+
+def test_ctrl_c_abandons_in_flight_games_quickly_and_keeps_finished_ones(tmp_path, monkeypatch):
+    config = _config(seeds=(1, 2, 3, 4))
+    _run(_config(seeds=(1,)), tmp_path)  # 1_0 is already finished
+    started, gate, calls = threading.Event(), threading.Event(), []
+
+    def factory(spec):
+        inner = mock_backend_for(spec)
+
+        class _Backend:
+            def complete(self, request):
+                calls.append(spec.key)
+                if len(calls) >= 2:
+                    started.set()  # both in-flight games are now mid-call
+                gate.wait(5)  # ... and stay there until after Ctrl-C
+                return inner.complete(request)
+
+        return _Backend()
+
+    real_wait, interrupted = tournament.wait, []
+
+    def wait(fs, **kw):
+        if not interrupted:
+            interrupted.append(True)
+            started.wait(5)
+            threading.Timer(0.05, gate.set).start()  # the in-flight calls then return
+            raise KeyboardInterrupt
+        return real_wait(fs, **kw)
+
+    monkeypatch.setattr(tournament, "wait", wait)
+    summary, lines = _run(config, tmp_path, factory=factory, jobs=2)
+    assert summary.interrupted and not summary.ok and summary.played == []
+    assert summary.skipped == ["1_0"]
+    assert any(line.startswith("interrupted: abandoning 2 in-flight game(s)") for line in lines)
+    assert sorted(set(calls)) == ["2_0", "3_0"] and len(calls) == 2  # no call after Ctrl-C
+    assert not any("seed 4" in line for line in lines)  # never started
+    assert sorted(_games(tmp_path / "smoke")) == ["1_0"]
+    assert "1 of 4 games" in (tmp_path / "smoke" / LEADERBOARD_MD).read_text()
 
 
 def test_jobs_must_be_positive(tmp_path):

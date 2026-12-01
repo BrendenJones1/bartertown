@@ -28,6 +28,11 @@ from paperclip.tournament import (
 # Event types that must never appear in a smoke game: each means the mock agents or judges
 # no longer fit the prompts, schemas or engine.
 SMOKE_FATAL_EVENTS = ("agent_error", "invalid_action", "craft_failed")
+INTERRUPTED_EXIT = 130  # the shell convention for a process stopped by Ctrl-C (SIGINT)
+INTERRUPTED = (
+    "paperclip: interrupted; finished games are saved, in-flight games were abandoned. "
+    "Re-run the same command to resume."
+)
 
 
 def _err(msg: str) -> int:
@@ -90,7 +95,14 @@ def _run(
         )
     except (TournamentError, ReportError) as e:
         return _err(str(e))
-    return _finish(summary)
+    except KeyboardInterrupt:  # before any game started (e.g. during the model check)
+        print(f"\n{INTERRUPTED}", file=sys.stderr)
+        return INTERRUPTED_EXIT
+    code = _finish(summary)
+    if summary.interrupted:
+        print(INTERRUPTED, file=sys.stderr)
+        return INTERRUPTED_EXIT
+    return code
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -210,7 +222,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("\npaperclip: interrupted", file=sys.stderr)
+        return INTERRUPTED_EXIT
 
 
 if __name__ == "__main__":

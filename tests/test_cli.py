@@ -8,7 +8,7 @@ import pytest
 from paperclip import cli
 from paperclip.agents.llm import AGENT_ROLE, mock_agent_responder
 from paperclip.llm.client import API_KEY_ENV_VARS, LLMError
-from paperclip.tournament import mock_backend_for
+from paperclip.tournament import RunSummary, mock_backend_for
 
 ROOT = Path(__file__).resolve().parents[1]
 DEV = str(ROOT / "config" / "dev.yaml")
@@ -121,6 +121,28 @@ def test_failed_run_exits_non_zero_with_message(tmp_path, monkeypatch, capsys):
     assert "re-run resumes" in captured.err
     assert (tmp_path / "dev-mock" / "leaderboard.md").exists()
     assert not list((tmp_path / "dev-mock" / "games").glob("*.json"))
+
+
+def test_ctrl_c_exits_130_without_a_traceback(tmp_path, monkeypatch, capsys):
+    def interrupted_run(config, out, **kw):
+        summary = RunSummary(run_dir=Path(out) / config.tournament.run_id, expected=8)
+        summary.skipped, summary.interrupted = ["1_0"], True
+        return summary
+
+    monkeypatch.setattr(cli, "run_tournament", interrupted_run)
+    assert cli.main(["run", "--config", DEV, "--out", str(tmp_path), "--mock"]) == 130
+    captured = capsys.readouterr()
+    assert "Games: 1/8 finished" in captured.out
+    assert "interrupted; finished games are saved" in captured.err
+    assert "Re-run the same command to resume" in captured.err
+
+    def ctrl_c_before_games(config, out, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_tournament", ctrl_c_before_games)
+    assert cli.main(["run", "--config", DEV, "--out", str(tmp_path), "--mock"]) == 130
+    err = capsys.readouterr().err
+    assert "interrupted" in err and "Traceback" not in err
 
 
 def test_report_on_a_directory_without_games_fails_cleanly(tmp_path, capsys):

@@ -37,6 +37,7 @@ from paperclip.llm.client import (
     Completion,
     LiteLLMBackend,
     LLMClient,
+    LLMError,
     MissingAPIKeyError,
     _redact,
     require_api_key,
@@ -200,16 +201,27 @@ def config_fingerprint(
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
+class RunAborted(LLMError):
+    """An LLM call skipped because the run was interrupted (agents pass, judges drop)."""
+
+
 class CallTally:
-    """Wraps an ``LLMClient`` (same ``complete`` signature) and counts calls per model."""
+    """Wraps an ``LLMClient`` (same ``complete`` signature) and counts calls per model.
+
+    Once ``abort`` is set (the run was interrupted) every call fails at once with
+    ``RunAborted`` without reaching the provider, so an abandoned game runs out in moments.
+    """
 
     FIELDS = ("calls", "failed", "prompt_tokens", "completion_tokens", "cost_usd")
 
-    def __init__(self, client: LLMClient) -> None:
+    def __init__(self, client: LLMClient, abort: threading.Event | None = None) -> None:
         self._client = client
+        self._abort = abort
         self.by_model: dict[str, Counter] = {}
 
     def complete(self, model: str, messages, **kw) -> Completion:
+        if self._abort is not None and self._abort.is_set():
+            raise RunAborted("the run was interrupted")
         tally = self.by_model.setdefault(model, Counter())
         tally["calls"] += 1
         try:
@@ -379,15 +391,17 @@ def play_game(
     catalog: Sequence[CatalogItem],
     anchors: Sequence[Anchor],
     fingerprint: str,
+    abort: threading.Event | None = None,
 ) -> dict:
-    """Play and score one game with fresh agents and judges; return its record."""
+    """Play and score one game with fresh agents and judges; return its record. Once
+    ``abort`` is set, the game's remaining LLM calls are skipped (its record is garbage)."""
     seats = _rotate(config.seats, spec.rotation)
     world = generate_world(spec.seed, config.game, len(seats), list(catalog))
     client = LLMClient(backend, calls_log)
-    seat_tallies = [CallTally(client) for _ in seats]
+    seat_tallies = [CallTally(client, abort) for _ in seats]
     temperature = config.game.agent_temperature
     agents = [LLMAgent(t, s.model, temperature) for t, s in zip(seat_tallies, seats, strict=True)]
-    judge_tally = CallTally(client)
+    judge_tally = CallTally(client, abort)
     appraiser = LLMAppraiser.for_seats(judge_tally, config.judges, seats, anchors=anchors)
     state = run_game(world, config.game, agents, appraiser)
     scores = score_game(state, seats, judge_tally, config.judges, anchors)
@@ -448,10 +462,11 @@ class RunSummary:
     skipped: list[str] = field(default_factory=list)
     played: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
+    interrupted: bool = False  # Ctrl-C: in-flight games were abandoned
 
     @property
     def ok(self) -> bool:
-        return not self.failures
+        return not self.failures and not self.interrupted
 
 
 def run_tournament(
@@ -511,6 +526,7 @@ def run_tournament(
     if real is not None and todo:
         preflight_models(config, LLMClient(real, run_dir / CALLS_LOG), progress)
     lock = threading.Lock()
+    abort = threading.Event()
 
     def say(msg: str) -> None:
         with lock:
@@ -528,8 +544,11 @@ def run_tournament(
             catalog=catalog,
             anchors=anchors,
             fingerprint=fingerprint,
+            abort=abort,
         )
         elapsed = time.perf_counter() - start
+        if abort.is_set():
+            return  # abandoned mid-game: its remaining calls were skipped, never save it
         if bad := unhealthy_models(record, max_failure_rate):
             raise TournamentError(
                 "; ".join(bad) + f" (limit {max_failure_rate:.0%} of calls per game). "
@@ -546,27 +565,39 @@ def run_tournament(
             finished = len(summary.played) + len(summary.skipped)
             progress(f"{label} finished in {elapsed:.1f}s ({finished}/{len(specs)} games done)")
 
-    summary.failures = _run_all(todo, play, jobs, say)
+    try:
+        summary.failures = _run_all(todo, play, jobs, say, abort)
+    except KeyboardInterrupt:
+        summary.interrupted = True
     for warning in report.write_leaderboards(run_dir).warnings:
         progress(f"warning: {warning}")
     return summary
 
 
 def _run_all(
-    todo: Sequence[GameSpec], play: Callable[[GameSpec], None], jobs: int, say: Progress
+    todo: Sequence[GameSpec],
+    play: Callable[[GameSpec], None],
+    jobs: int,
+    say: Progress,
+    abort: threading.Event,
 ) -> list[str]:
     """Run ``play`` over ``todo`` with at most ``jobs`` in flight; stop scheduling at the first
-    failure. Returns one message per failed game."""
+    failure. Returns one message per failed game.
+
+    On Ctrl-C: set ``abort`` (each in-flight game finishes its current LLM call, then skips
+    the rest and is not saved), wait the moments that takes, and re-raise.
+    """
     failures: list[str] = []
     queue = iter(todo)
-    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="game") as pool:
-        running = {}
+    pool = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="game")
+    running = {}
 
-        def submit_next() -> None:
-            spec = next(queue, None)
-            if spec is not None:
-                running[pool.submit(play, spec)] = spec
+    def submit_next() -> None:
+        spec = next(queue, None)
+        if spec is not None:
+            running[pool.submit(play, spec)] = spec
 
+    try:
         for _ in range(jobs):
             submit_next()
         while running:
@@ -585,6 +616,16 @@ def _run_all(
                     say(f"{label} CRASHED; no new games will start")
                 if not failures:
                     submit_next()
+    except KeyboardInterrupt:
+        abort.set()
+        say(
+            f"interrupted: abandoning {len(running)} in-flight game(s), which will not be saved; "
+            "finished games are saved. Re-run the same command to resume."
+        )
+        wait(running)  # quick: every remaining LLM call of those games is skipped
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     return failures
 
 
