@@ -128,6 +128,7 @@ class LiteLLMBackend:
             litellm.APIConnectionError,
             litellm.ServiceUnavailableError,
             litellm.InternalServerError,
+            litellm.BadGatewayError,
         )
         try:
             response = litellm.completion(**kwargs)

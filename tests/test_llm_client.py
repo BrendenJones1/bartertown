@@ -137,6 +137,7 @@ def _fake_litellm(monkeypatch, completion, cost):
         setattr(mod, name, type(name, (Exception,), {}))
     mod.ServiceUnavailableError = type("ServiceUnavailableError", (Exception,), {})
     mod.InternalServerError = type("InternalServerError", (Exception,), {})
+    mod.BadGatewayError = type("BadGatewayError", (Exception,), {})
     mod.completion = completion
     mod.completion_cost = cost
     monkeypatch.setitem(sys.modules, "litellm", mod)
@@ -199,7 +200,27 @@ def test_litellm_backend_classifies_errors(monkeypatch):
     mod.completion = raiser(mod.RateLimitError("slow down"))
     with pytest.raises(TransientLLMError, match="RateLimitError"):
         backend.complete(req)
+    mod.completion = raiser(mod.BadGatewayError("upstream 502"))
+    with pytest.raises(TransientLLMError, match="BadGatewayError"):
+        backend.complete(req)
     mod.completion = raiser(ValueError("bad auth"))
     with pytest.raises(LLMError, match="bad auth") as info:
         backend.complete(req)
     assert not isinstance(info.value, TransientLLMError)
+
+
+def test_502_bad_gateway_is_retried_like_other_transient_errors(monkeypatch, tmp_path):
+    mod = _fake_litellm(monkeypatch, None, lambda completion_response: 0.0)
+    calls = []
+
+    def completion(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise mod.BadGatewayError("502 from upstream")
+        return _response("recovered")
+
+    mod.completion = completion
+    client, sleeps = _client(LiteLLMBackend(environ={"OPENAI_API_KEY": "k"}), tmp_path)
+    out = client.complete("openai/gpt-x", MSGS, temperature=0, role="agent")
+    assert out.text == "recovered" and out.attempts == 2 and len(calls) == 2
+    assert sleeps == [1.0]
