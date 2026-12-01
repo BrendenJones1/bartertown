@@ -6,6 +6,7 @@ injected ``Backend``: ``LiteLLMBackend`` for real calls, ``MockBackend`` / ``Rep
 ``litellm``, and this module only imports it lazily inside ``LiteLLMBackend``.
 """
 
+import hashlib
 import json
 import os
 import threading
@@ -48,6 +49,16 @@ class LLMRequest:
     role: str
     max_tokens: int | None = None
     timeout: float | None = None
+
+    def key(self) -> str:
+        """Stable hash of what determines a response (model, messages, temperature).
+
+        ``role``, ``max_tokens`` and ``timeout`` are excluded so cassettes survive relabelling.
+        """
+        payload = json.dumps(
+            [self.model, [dict(m) for m in self.messages], self.temperature], sort_keys=True
+        )
+        return hashlib.sha256(payload.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
