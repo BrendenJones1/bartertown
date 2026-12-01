@@ -1,11 +1,12 @@
 """Audit what agents receive (CLAUDE.md §6): no base values, no other seats' preferences."""
 
+import json
 from pathlib import Path
 
 from paperclip.actions import Phase
 from paperclip.agents.scripted import RandomTrader
 from paperclip.config import load_config
-from paperclip.engine import run_game
+from paperclip.engine import auction_phase, new_game, run_game
 from paperclip.observation import build_observation
 from paperclip.world import generate_world
 
@@ -110,3 +111,39 @@ def test_pending_offer_only_when_responding():
             assert (obs.pending_offer is not None) == (phase is Phase.TRADE_RESPONSE)
             if obs.pending_offer is not None:
                 assert obs.pending_offer.to_seat == obs.seat
+
+
+def test_bid_phase_observation_leaks_no_values_totals_or_other_bids():
+    world = generate_world(SEED, GAME, N)
+    state = new_game(world, GAME.model_copy(update={"auction_items_per_turn": 1}))
+    state.turn = 1
+    lot = world.reserve[0]
+    bid0 = list(world.inventories[0][:2])
+    state.values.update({lot: 987.654, bid0[0]: 111.111, bid0[1]: 222.222})
+    seen = {}
+
+    class Bidder:
+        def __init__(self, seat):
+            self.seat = seat
+
+        def act(self, observation, phase):
+            seen[self.seat] = observation
+            return {"items": bid0} if self.seat == 0 else {"items": []}
+
+    auction_phase(state, [Bidder(s) for s in range(N)])
+    assert state.auction_results[0].winner == 0 and state.values[lot] == 987.654
+    assert sorted(seen) == list(range(N))
+    for obs in seen.values():
+        assert obs.phase is Phase.AUCTION_BID and obs.auction_lot.id == lot
+        data = obs.model_dump(mode="json")
+        text = json.dumps(data)
+        for secret in ("987.654", "111.111", "222.222", "333.333"):
+            assert secret not in text
+        for path, key, leaf in _walk(data):
+            if key is not None:
+                assert key in ALLOWED_KEYS or path == ("preferences",), (path, key)
+            elif isinstance(leaf, float):
+                assert path[:1] == ("preferences",), (path, leaf)
+        # Sealed: the current lot has no result yet, and nothing says what seat 0 bid.
+        assert data["auction_results"] == [] and data["history"] == []
+        assert data["auction_lot"].keys() == {"id", "name", "category", "description"}
