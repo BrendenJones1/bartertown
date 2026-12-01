@@ -1,5 +1,6 @@
 import json
 import sys
+import threading
 import types
 
 import pytest
@@ -271,3 +272,43 @@ def test_calls_log_error_field_is_redacted(monkeypatch, tmp_path):
         "LLMError: auth failed for [REDACTED]",
         "TransientLLMError: rate limited, key [REDACTED]",
     ]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        types.SimpleNamespace(choices=[], usage=None),
+        types.SimpleNamespace(choices=None),
+        types.SimpleNamespace(choices=[types.SimpleNamespace(message=None)]),
+        types.SimpleNamespace(),
+        _response(content={"not": "text"}),
+    ],
+)
+def test_malformed_provider_response_is_a_non_transient_llm_error(monkeypatch, tmp_path, response):
+    _fake_litellm(monkeypatch, lambda **kw: response, lambda completion_response: 0.0)
+    client, sleeps = _client(LiteLLMBackend(environ={"OPENAI_API_KEY": "k"}), tmp_path)
+    with pytest.raises(LLMError, match="malformed response") as info:
+        client.complete("openai/gpt-x", MSGS, temperature=0, role="agent")
+    assert not isinstance(info.value, TransientLLMError)
+    assert sleeps == []  # not retried
+    (rec,) = _log(tmp_path)
+    assert rec["ok"] is False and "malformed response" in rec["error"]
+
+
+def test_concurrent_appends_from_many_clients_keep_calls_log_valid_jsonl(tmp_path):
+    log = tmp_path / "calls.jsonl"
+    long_text = "x" * 20_000  # long lines make interleaving likely without a shared lock
+
+    def worker(k):
+        client = LLMClient(ScriptedBackend(*[BackendResponse(long_text)] * 50), log)
+        for _ in range(50):
+            client.complete(f"m{k}", MSGS, temperature=0, role="r" * 50_000)
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    lines = log.read_text().splitlines()
+    assert len(lines) == 400
+    assert all(json.loads(line)["ok"] for line in lines)
