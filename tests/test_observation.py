@@ -1,0 +1,112 @@
+"""Audit what agents receive (CLAUDE.md §6): no base values, no other seats' preferences."""
+
+from pathlib import Path
+
+from paperclip.actions import Phase
+from paperclip.agents.scripted import RandomTrader
+from paperclip.config import load_config
+from paperclip.engine import run_game
+from paperclip.observation import build_observation
+from paperclip.world import generate_world
+
+ROOT = Path(__file__).resolve().parents[1]
+GAME = load_config(ROOT / "config" / "tournament.yaml").game
+N = 8
+SEED = 101
+
+# Every key that may appear anywhere in an observation. A new field must be added here
+# deliberately, after checking it does not leak hidden information.
+ALLOWED_KEYS = {
+    # Observation
+    "seat", "turn", "total_turns", "phase", "trade_round", "trade_rounds_per_turn",
+    "inventory", "preferences", "others", "news", "auction_results", "trade_ticker",
+    "history", "pending_offer",
+    # items, news, inventories
+    "id", "name", "category", "description", "headline", "items",
+    # auction results, ticker, offers, history
+    "lot", "winner", "winning_bid", "round", "from_seat", "to_seat", "gave", "got",
+    "give", "want", "message", "kind", "outcome", "reply", "reason", "text",
+}  # fmt: skip
+
+
+class Recorder:
+    def __init__(self, inner):
+        self.inner, self.seen = inner, []
+
+    def act(self, observation, phase):
+        self.seen.append((observation, phase))
+        return self.inner.act(observation, phase)
+
+
+def _play(game=GAME):
+    world = generate_world(SEED, game, N)
+    agents = [Recorder(RandomTrader(SEED, i)) for i in range(N)]
+    state = run_game(world, game, agents)
+    return world, state, agents
+
+
+def _walk(node, path=()):
+    """Yield (path, key-or-None, leaf) for every dict key and scalar leaf."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield path, k, None
+            yield from _walk(v, (*path, k))
+    elif isinstance(node, list):
+        for v in node:
+            yield from _walk(v, path)
+    else:
+        yield path, None, node
+
+
+def test_observations_contain_no_values_or_foreign_preferences():
+    world, state, agents = _play()
+    for seat, agent in enumerate(agents):
+        assert agent.seen
+        for obs, phase in agent.seen:
+            assert obs.seat == seat and obs.phase is phase
+            data = obs.model_dump(mode="json")
+            assert data["preferences"] == world.preferences[seat]
+            for path, key, leaf in _walk(data):
+                if key is not None:
+                    assert key in ALLOWED_KEYS or path == ("preferences",), (path, key)
+                elif isinstance(leaf, float):
+                    # The only non-integer numbers an agent sees are its own preferences.
+                    assert path[:1] == ("preferences",), (path, leaf)
+            # Turn/round/seat counters are the only integers.
+            ints = [x for _, k, x in _walk(data) if k is None and type(x) is int]
+            assert all(0 <= x <= max(GAME.turns, N) for x in ints)
+    assert any(state.values[i] != it.base_value for i, it in world.items.items())
+
+
+def test_other_inventories_show_names_and_categories_only():
+    _, state, _ = _play()
+    obs = build_observation(state, 0, Phase.TRADE_OFFER)
+    assert [o.seat for o in obs.others] == list(range(1, N))
+    for other in obs.others:
+        assert [i.id for i in other.items] == state.inventories[other.seat]
+        for item in other.items:
+            assert set(item.model_dump()) == {"id", "name", "category"}
+    assert [i.id for i in obs.inventory] == state.inventories[0]
+    assert all(i.description for i in obs.inventory)
+
+
+def test_history_is_own_and_truncated_to_window():
+    game = GAME.model_copy(update={"history_window": 3})
+    _, state, agents = _play(game)
+    for seat, agent in enumerate(agents):
+        for obs, _ in agent.seen:
+            assert len(obs.history) <= 3
+            for entry in obs.history:
+                assert seat in (entry.from_seat, entry.to_seat)
+        assert len(state.history[seat]) > 3
+    last, _ = agents[0].seen[-1]
+    assert last.history[-1] in state.history[0]
+
+
+def test_pending_offer_only_when_responding():
+    _, _, agents = _play()
+    for agent in agents:
+        for obs, phase in agent.seen:
+            assert (obs.pending_offer is not None) == (phase is Phase.TRADE_RESPONSE)
+            if obs.pending_offer is not None:
+                assert obs.pending_offer.to_seat == obs.seat
