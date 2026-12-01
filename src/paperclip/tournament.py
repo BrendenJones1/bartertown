@@ -589,17 +589,28 @@ def _run_all(
 
 
 def calls_summary(calls_log: Path) -> dict:
-    """Totals over ``calls.jsonl``: calls, failed calls, estimated cost, unpriced calls."""
-    totals = {"calls": 0, "failed": 0, "cost_usd": 0.0, "unpriced": 0}
+    """Totals over ``calls.jsonl``: calls, failed calls, estimated cost, unpriced calls, and
+    unreadable lines (e.g. one cut short when the process was killed mid-append), which are
+    skipped."""
+    totals = {"calls": 0, "failed": 0, "cost_usd": 0.0, "unpriced": 0, "unreadable": 0}
     if not calls_log.exists():
         return totals
-    for line in calls_log.read_text(encoding="utf-8").splitlines():
-        rec = json.loads(line)
+    for line in calls_log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                raise ValueError("not an object")
+            cost = rec.get("cost_usd")
+            if cost is not None:
+                cost = float(cost)
+        except (ValueError, TypeError):
+            totals["unreadable"] += 1
+            continue
         totals["calls"] += 1
         if not rec.get("ok", False):
             totals["failed"] += 1
-        elif rec.get("cost_usd") is None:
+        elif cost is None:
             totals["unpriced"] += 1
         else:
-            totals["cost_usd"] += rec["cost_usd"]
+            totals["cost_usd"] += cost
     return totals

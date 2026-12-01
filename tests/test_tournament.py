@@ -254,6 +254,25 @@ def test_games_from_seeds_no_longer_in_the_config_are_not_aggregated(tmp_path):
     assert "Games finished: 1 / 1." in board and "| 1 |" in board.split("## Impress")[0]
 
 
+def test_calls_summary_skips_unreadable_lines(tmp_path):
+    log = tmp_path / CALLS_LOG
+    assert tournament.calls_summary(log)["calls"] == 0  # no log yet
+    good = [
+        {"ok": True, "cost_usd": 0.25},
+        {"ok": True, "cost_usd": None},
+        {"ok": False, "cost_usd": None},
+    ]
+    lines = [json.dumps(r) for r in good] + ["[1]", '{"ok": true, "cost_usd": "x"}']
+    log.write_text("\n".join(lines) + '\n{"ok": true, "cost_u')  # killed mid-append
+    assert tournament.calls_summary(log) == {
+        "calls": 3,
+        "failed": 1,
+        "cost_usd": 0.25,
+        "unpriced": 1,
+        "unreadable": 3,
+    }
+
+
 def test_write_json_atomic_leaves_no_temp_file_on_failure(tmp_path):
     path = tmp_path / "games" / "1_0.json"
     with pytest.raises(TypeError):

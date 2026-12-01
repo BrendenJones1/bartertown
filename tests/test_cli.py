@@ -89,9 +89,12 @@ def test_mock_run_resumes_and_report_rebuilds_identically(tmp_path, capsys):
     games = _game_files(run_dir)
     assert list(games) == ["1_0.json"]
 
+    with (run_dir / "calls.jsonl").open("a") as fh:
+        fh.write('{"ok": true, "cost')  # a previous run killed mid-append
     assert cli.main(args) == 0
     out = capsys.readouterr().out
     assert "1 skipped as already finished" in out and "started" not in out
+    assert "1 unreadable lines skipped" in out
     assert _game_files(run_dir) == games
 
     files = [(run_dir / f).read_text() for f in ("leaderboard.md", "leaderboard.csv")]

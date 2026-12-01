@@ -57,7 +57,10 @@ def _finish(summary: RunSummary) -> int:
         f"\nGames: {done}/{summary.expected} finished ({len(summary.played)} played now, "
         f"{len(summary.skipped)} skipped as already finished)."
     )
-    print(f"LLM calls logged: {calls['calls']} ({calls['failed']} failed); est. cost {cost}.")
+    skipped = f", {calls['unreadable']} unreadable lines skipped" if calls["unreadable"] else ""
+    print(
+        f"LLM calls logged: {calls['calls']} ({calls['failed']} failed{skipped}); est. cost {cost}."
+    )
     print(f"Results: {summary.run_dir}  (leaderboard: {summary.run_dir / LEADERBOARD_MD})")
     if summary.failures:
         for failure in summary.failures:
