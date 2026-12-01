@@ -10,6 +10,7 @@ import pytest
 from paperclip.actions import (
     DEFAULTS,
     SCHEMAS,
+    ActionError,
     AuctionBidAction,
     Phase,
     TradeOfferAction,
@@ -139,6 +140,52 @@ def test_parse_reply_tolerates_prose_and_fences(text):
 def test_parse_reply_rejects_non_actions(text):
     with pytest.raises(ValueError):
         parse_reply(Phase.AUCTION_BID, text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Pass format is {"items": []}. My bid: {"items": ["a"]}',
+        'Pass is ```{"items": []}``` but I bid:\n```json\n{"items": ["a"]}\n```',
+        'Not {"x": {"items": []}}, as said in "{}" ... my bid: {"items": ["a"]}',
+    ],
+)
+def test_parse_reply_takes_the_last_answer_not_a_quoted_pass(text):
+    assert parse_reply(Phase.AUCTION_BID, text) == AuctionBidAction(items=["a"])
+
+
+def test_parse_reply_invalid_last_object_is_an_error_not_an_earlier_pass():
+    text = 'I considered passing with {} but I bid {"items": ["a", "b", "c", "d"]}'
+    with pytest.raises(ActionError, match="at most 3"):
+        parse_reply(Phase.AUCTION_BID, text)
+
+
+def test_parse_reply_never_falls_through_to_json_nested_in_a_whole_reply():
+    text = '{"offer": {"to": 3, "give": ["a"], "want": [], "message": "a {} b"}}'
+    with pytest.raises(ActionError, match="want"):
+        parse_reply(Phase.TRADE_OFFER, text)
+
+
+def test_parse_reply_ignores_braces_inside_strings_of_a_prose_object():
+    text = 'Answer: {"offer": {"to": 3, "give": ["a"], "want": [], "message": "{}"}} ok'
+    with pytest.raises(ActionError, match="want"):
+        parse_reply(Phase.TRADE_OFFER, text)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'Pass format is {"items": []}. My bid: {"items": ["a", "b", "c", "d"]}',
+        '{"offer": {"to": 3, "give": ["a"], "want": [], "message": "a {} b"}}',
+    ],
+)
+def test_schema_invalid_answer_goes_to_retry_with_its_error(reply):
+    phase = Phase.TRADE_OFFER if reply.startswith('{"offer"') else Phase.AUCTION_BID
+    agent, backend = _agent(reply, PASS_REPLIES[phase])
+    assert agent.act(_obs(phase), phase) == DEFAULTS[phase]
+    assert len(backend.requests) == 2 and agent.stats["retries"] == 1
+    retry = backend.requests[1].messages[-1]["content"]
+    assert ("want" in retry) if phase is Phase.TRADE_OFFER else ("at most 3" in retry)
 
 
 # --- agent -------------------------------------------------------------------

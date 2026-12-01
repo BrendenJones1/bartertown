@@ -5,12 +5,11 @@ already carries the agent's own history). A reply that is not a valid action get
 quoting the validation error; a second failure, or a provider error, is a pass.
 """
 
-import itertools
 import json
 import random
 import re
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 
 from paperclip.actions import DEFAULTS, ActionError, Phase, parse_action
 from paperclip.agents.prompts import STATE_HEADER, build_messages, parse_state, retry_prompt
@@ -23,42 +22,77 @@ AGENT_ROLE = "agent"
 MAX_ATTEMPTS = 2  # the first reply plus one retry (CLAUDE.md §6)
 MAX_ECHO_CHARS = 2000  # cap on a bad reply quoted back in the retry, to bound tokens
 
-_DECODER = json.JSONDecoder()
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _NOTHING = object()
 
 
-def _decode(text: str, start: int = 0, *, whole: bool = False) -> object:
-    """The JSON value in ``text`` (all of it if ``whole``, else from ``start``), or _NOTHING."""
+def _decode(text: str) -> object:
+    """``text`` decoded as one JSON value, or _NOTHING."""
     try:
-        return json.loads(text) if whole else _DECODER.raw_decode(text, start)[0]
+        return json.loads(text)
     except ValueError:
         return _NOTHING
 
 
-def _candidates(text: str) -> Iterator[object]:
-    """JSON values found in ``text``: the whole reply, fenced blocks, then each ``{...}``."""
-    chunks = [text.strip(), *(m.strip() for m in _FENCE.findall(text))]
-    found = (_decode(chunk, whole=True) for chunk in chunks)
-    found_inline = (_decode(text, i) for i, ch in enumerate(text) if ch == "{")
-    for value in itertools.chain(found, found_inline):
+def _balanced_end(text: str, start: int) -> int | None:
+    """End index of the ``{...}`` opening at ``start``; braces inside strings don't count."""
+    depth, in_string, escaped = 0, False, False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def _top_level_objects(text: str) -> list[object]:
+    """JSON objects in prose, outermost only: nothing nested in a ``{...}`` is a candidate."""
+    found, i = [], 0
+    while (i := text.find("{", i)) != -1:
+        end = _balanced_end(text, i)
+        if end is None:  # never closes: this brace is prose, look further on
+            i += 1
+            continue
+        value = _decode(text[i:end])
         if value is not _NOTHING:
-            yield value
+            found.append(value)
+        i = end
+    return found
+
+
+def _reply_json(text: str) -> object:
+    """The one JSON value a reply stands for (see ``parse_reply``)."""
+    whole = _decode(text.strip())
+    if whole is not _NOTHING:
+        return whole
+    fenced = [v for v in (_decode(b.strip()) for b in _FENCE.findall(text)) if v is not _NOTHING]
+    found = fenced or _top_level_objects(text)
+    if not found:
+        raise ActionError("the reply contains no JSON object")
+    return found[-1]
 
 
 def parse_reply(phase: Phase, text: str) -> object:
-    """The first JSON value in ``text`` that is a valid ``phase`` action.
+    """Validate the action in ``text``, tolerating prose and code fences around it.
 
-    Tolerates prose and code fences around the JSON. Raises ``ActionError`` with the first
-    candidate's validation error, or a "no JSON" error if the reply contains none.
+    Exactly one JSON value is validated: the whole reply if it is JSON; else the last fenced
+    JSON block; else the last top-level ``{...}`` in the prose (models tend to quote the
+    format first and answer last). If that value is not a valid action, ``ActionError``
+    carries its validation error, and nothing earlier or nested is tried instead.
     """
-    first_error: ActionError | None = None
-    for candidate in _candidates(text):
-        try:
-            return parse_action(phase, candidate)
-        except ActionError as e:
-            first_error = first_error or e
-    raise first_error or ActionError("the reply contains no JSON object")
+    return parse_action(phase, _reply_json(text))
 
 
 class LLMAgent:
