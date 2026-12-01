@@ -1,0 +1,237 @@
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from paperclip.actions import Phase
+from paperclip.agents.scripted import RandomTrader, ScriptedAgent
+from paperclip.config import load_config
+from paperclip.engine import new_game, run_game, run_turn, trade_order
+from paperclip.observation import NewsItem, Notice, OfferRecord
+from paperclip.world import TrendShock, generate_world
+
+ROOT = Path(__file__).resolve().parents[1]
+GAME = load_config(ROOT / "config" / "tournament.yaml").game
+ONE_TURN = GAME.model_copy(update={"turns": 1, "trade_rounds_per_turn": 1})
+N = 8
+SEED = 101
+
+
+def _world(seed: int = SEED):
+    return generate_world(seed, GAME, N)
+
+
+def _agents(**scripted: ScriptedAgent) -> list[ScriptedAgent]:
+    """Pass-only agents, with overrides keyed ``s<seat>``."""
+    return [scripted.get(f"s{i}", ScriptedAgent()) for i in range(N)]
+
+
+def _offer(to, give, want, message=""):
+    return {"offer": {"to": to, "give": list(give), "want": list(want), "message": message}}
+
+
+def _random_game(seed: int = SEED, game=GAME):
+    return run_game(_world(seed), game, [RandomTrader(seed, i) for i in range(N)])
+
+
+def _offers(state):
+    return [e for e in state.events if e["type"] == "offer"]
+
+
+# --- full game ---------------------------------------------------------------
+
+
+def test_full_scripted_game_is_deterministic():
+    a, b = _random_game(), _random_game()
+    assert a.events == b.events
+    assert a.inventories == b.inventories
+    assert a.values == b.values
+    outcomes = Counter(e["outcome"] for e in _offers(a))
+    assert outcomes["accepted"] > 0 and outcomes["rejected"] > 0  # the test is not vacuous
+    assert a.turn == GAME.turns
+    assert _random_game(seed=202).events != a.events
+
+
+def test_trades_conserve_items():
+    world = _world()
+    state = _random_game()
+    held = [i for inv in state.inventories for i in inv] + state.reserve
+    start = [i for inv in world.inventories for i in inv] + list(world.reserve)
+    assert sorted(held) == sorted(start)
+    assert len(set(held)) == len(held)
+    assert state.inventories != [list(inv) for inv in world.inventories]
+
+
+def test_run_game_requires_one_agent_per_seat():
+    with pytest.raises(ValueError, match="need 8 agents"):
+        run_game(_world(), GAME, _agents()[:7])
+
+
+def test_engine_does_not_import_litellm():
+    code = "import sys, paperclip.engine; sys.exit('litellm' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+# --- trading -----------------------------------------------------------------
+
+
+def test_trade_order_rotates_with_turn():
+    assert trade_order(1, 4) == [0, 1, 2, 3]
+    assert trade_order(3, 4) == [2, 3, 0, 1]
+    assert trade_order(5, 4) == [0, 1, 2, 3]
+    state = new_game(_world(), GAME)
+    state.turn = 2  # run_turn advances to turn 3
+    run_turn(state, _agents())
+    passes = [e["seat"] for e in state.events if e["type"] == "pass"]
+    assert passes == trade_order(3, N) * GAME.trade_rounds_per_turn
+
+
+def test_accepted_many_for_one_trade_moves_items_and_is_public():
+    w = _world()
+    give, want = w.inventories[0][:2], w.inventories[1][:1]
+    s0 = ScriptedAgent(offers=[_offer(1, give, want, "two for one?")])
+    s1 = ScriptedAgent(responses=[{"accept": True, "reply": "sure"}])
+    state = run_game(w, ONE_TURN, _agents(s0=s0, s1=s1))
+
+    assert set(want) <= set(state.inventories[0]) and not set(give) & set(state.inventories[0])
+    assert set(give) <= set(state.inventories[1]) and not set(want) & set(state.inventories[1])
+    [trade] = state.ticker
+    assert (trade.from_seat, trade.to_seat) == (0, 1)
+    assert [r.id for r in trade.gave] == list(give) and [r.id for r in trade.got] == list(want)
+    [record] = state.history[0]
+    assert state.history[1] == [record]
+    assert record.outcome == "accepted" and record.message == "two for one?"
+    assert record.reply == "sure"
+    # The recipient saw the pending offer when deciding.
+    [resp_obs] = [o for o in s1.seen if o.phase is Phase.TRADE_RESPONSE]
+    assert resp_obs.pending_offer.from_seat == 0
+    assert [r.id for r in resp_obs.pending_offer.give] == list(give)
+
+
+def test_rejected_trade_changes_nothing():
+    w = _world()
+    s0 = ScriptedAgent(offers=[_offer(1, w.inventories[0][:1], w.inventories[1][:1])])
+    s1 = ScriptedAgent(responses=[{"accept": False, "reply": "no"}])
+    state = run_game(w, ONE_TURN, _agents(s0=s0, s1=s1))
+    assert state.inventories == [list(inv) for inv in w.inventories]
+    assert state.ticker == []
+    assert [e["outcome"] for e in _offers(state)] == ["rejected"]
+    assert state.history[1][0].reply == "no"
+
+
+@pytest.mark.parametrize(
+    ("make_offer", "reason"),
+    [
+        (lambda w: _offer(1, w.inventories[2][:1], w.inventories[1][:1]), "you do not own"),
+        (lambda w: _offer(1, w.inventories[0][:1], w.inventories[2][:1]), "seat 1 does not own"),
+        (lambda w: _offer(1, ["no-such-item"], w.inventories[1][:1]), "unknown item"),
+        (lambda w: _offer(1, w.inventories[0][:1], [w.reserve[0]]), "seat 1 does not own"),
+        (lambda w: _offer(0, w.inventories[0][:1], w.inventories[0][1:2]), "yourself"),
+        (lambda w: _offer(99, w.inventories[0][:1], w.inventories[1][:1]), "no seat 99"),
+    ],
+)
+def test_unexecutable_offers_are_rejected_and_logged(make_offer, reason):
+    w = _world()
+    s1 = ScriptedAgent(responses=[{"accept": True}])
+    state = run_game(w, ONE_TURN, _agents(s0=ScriptedAgent(offers=[make_offer(w)]), s1=s1))
+    [event] = _offers(state)
+    assert event["outcome"] == "invalid" and reason in event["reason"]
+    assert state.inventories == [list(inv) for inv in w.inventories]
+    assert state.ticker == []
+    assert isinstance(state.history[0][0], OfferRecord) and reason in state.history[0][0].reason
+    assert all(o.phase is Phase.TRADE_OFFER for o in s1.seen)  # recipient never asked
+    assert state.history[1] == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        lambda w: _offer(1, ["a", "b", "c", "d", "e", "f"], w.inventories[1][:1]),
+        lambda w: _offer(1, [], w.inventories[1][:1]),
+        lambda w: _offer(1, w.inventories[0][:1], [], "gift"),
+        lambda w: "{not json",
+        lambda w: {"offer": {"to": 1}},
+    ],
+)
+def test_malformed_offers_are_logged_and_treated_as_pass(raw):
+    w = _world()
+    state = run_game(w, ONE_TURN, _agents(s0=ScriptedAgent(offers=[raw(w)])))
+    [event] = [e for e in state.events if e["type"] == "invalid_action"]
+    assert event["seat"] == 0 and event["phase"] == "trade_offer" and event["error"]
+    [notice] = state.history[0]
+    assert isinstance(notice, Notice) and "invalid" in notice.text
+    assert _offers(state) == []
+    assert state.inventories == [list(inv) for inv in w.inventories]
+
+
+def test_item_traded_away_earlier_in_round_is_rejected():
+    w = _world()
+    x = w.inventories[0][0]
+    s0 = ScriptedAgent(offers=[_offer(1, [x], w.inventories[1][:1])])
+    s1 = ScriptedAgent(responses=[{"accept": True}])
+    # Seat 2 acts after seat 0 in turn 1 and asks seat 0 for x, which seat 0 no longer has.
+    s2 = ScriptedAgent(offers=[_offer(0, w.inventories[2][:1], [x])])
+    state = run_game(w, ONE_TURN, _agents(s0=s0, s1=s1, s2=s2))
+    first, second = _offers(state)
+    assert first["outcome"] == "accepted"
+    assert second["outcome"] == "invalid" and "seat 0 does not own" in second["reason"]
+    assert x in state.inventories[1]
+
+
+def test_malformed_response_is_logged_and_treated_as_reject():
+    w = _world()
+    s0 = ScriptedAgent(offers=[_offer(1, w.inventories[0][:1], w.inventories[1][:1])])
+    s1 = ScriptedAgent(responses=[{"accept": "maybe"}])
+    state = run_game(w, ONE_TURN, _agents(s0=s0, s1=s1))
+    assert [e["phase"] for e in state.events if e["type"] == "invalid_action"] == ["trade_response"]
+    assert [e["outcome"] for e in _offers(state)] == ["rejected"]
+    assert state.inventories == [list(inv) for inv in w.inventories]
+
+
+# --- news / trend shocks -----------------------------------------------------
+
+
+def test_trend_shock_fires_on_its_turn_for_its_category_only():
+    shock = TrendShock(turn=2, category="music", multiplier=2.5, headline="Music is hot!")
+    w = replace(_world(), trends=(shock,))
+    state = new_game(w, GAME)
+    base = {i: it.base_value for i, it in w.items.items()}
+    music = {i for i, it in w.items.items() if it.category == "music"}
+    assert music & set(w.reserve)  # shocks reach reserve items too
+
+    agents = _agents()
+    run_turn(state, agents)
+    assert state.values == base and state.news == []
+
+    run_turn(state, agents)
+    for i, v in state.values.items():
+        assert v == (base[i] * 2.5 if i in music else base[i])
+    assert state.news == [NewsItem(turn=2, headline="Music is hot!")]
+    [event] = [e for e in state.events if e["type"] == "news"]
+    assert event == {
+        "type": "news",
+        "turn": 2,
+        "category": "music",
+        "multiplier": 2.5,
+        "headline": "Music is hot!",
+    }
+    # Announced to agents from that turn on.
+    assert agents[0].seen[-1].news == [NewsItem(turn=2, headline="Music is hot!")]
+
+    run_turn(state, agents)
+    assert state.values[next(iter(music))] == base[next(iter(music))] * 2.5
+
+
+def test_generated_trend_schedule_is_applied_over_a_full_game():
+    w = _world()
+    state = _random_game()
+    assert [(n.turn, n.headline) for n in state.news] == [(t.turn, t.headline) for t in w.trends]
+    for item_id, item in w.items.items():
+        expected = item.base_value
+        for t in w.trends:
+            if t.category == item.category:
+                expected *= t.multiplier
+        assert state.values[item_id] == pytest.approx(expected)
