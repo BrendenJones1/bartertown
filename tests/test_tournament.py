@@ -248,6 +248,7 @@ def test_write_json_atomic_leaves_no_temp_file_on_failure(tmp_path):
     assert list(path.parent.iterdir()) == []
     write_json_atomic(path, {"ok": 1})
     assert json.loads(path.read_text()) == {"ok": 1}
+    assert path.stat().st_mode & 0o777 == 0o644
     assert [p.name for p in path.parent.iterdir()] == ["1_0.json"]
 
 
