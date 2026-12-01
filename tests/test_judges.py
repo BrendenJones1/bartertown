@@ -14,6 +14,7 @@ from paperclip.config import JudgeSettings, PanelJudge, load_config
 from paperclip.engine import craft_phase, new_game
 from paperclip.judges import (
     CRAFTING_JUDGE_ROLE,
+    EMPTY_REPLY,
     ITEM_HEADER,
     NORMALIZER_ROLE,
     JudgeReplyError,
@@ -321,3 +322,57 @@ def test_judges_and_appraisal_do_not_import_litellm():
 
     code = "import sys, paperclip.judges, paperclip.appraisal; sys.exit('litellm' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+# --- panel robustness ------------------------------------------------------------------
+
+
+def test_huge_integer_score_is_a_bad_reply_not_a_crash():
+    with pytest.raises(JudgeReplyError, match="too large"):
+        parse_score('{"score": ' + "9" * 400 + ', "justification": "x"}')
+
+
+def test_unexpected_exceptions_drop_the_judge_instead_of_crashing():
+    judges = _judges("a", "b", "c", "d")
+    huge = '{"score": ' + "9" * 400 + ', "justification": "x"}'
+    # KeyError stands in for an unexpected response shape.
+    backend = PanelBackend(
+        {"p/a": huge, "p/b": KeyError("choices"), "p/c": _score(5), "p/d": _score(9)}
+    )
+    appraisal = _appraiser(backend, judges, ["z"]).appraise(PROPOSAL, INPUTS, 0)
+    assert appraisal.value == 7.0 and set(appraisal.dropped) == {"a", "b"}
+    assert appraisal.dropped["b"] == "error: KeyError: 'choices'"  # type and message
+
+
+def test_unexpected_error_text_is_truncated_and_redacted(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "hunter2-secret-value")
+    boom = RuntimeError("bad " + "x" * 500 + " hunter2-secret-value")
+    backend = PanelBackend({"p/b": boom, "p/c": _score(5)})
+    appraisal = _appraiser(backend, _judges("a", "b", "c"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    reason = appraisal.dropped["b"]
+    assert reason.startswith("error: RuntimeError: bad xxx") and len(reason) <= 200 + len("error: ")
+    assert "hunter2" not in reason
+    backend = PanelBackend({"p/b": _score(5)}, normalizer=RuntimeError("key hunter2-secret-value"))
+    with pytest.raises(AppraisalError, match="normalizer failed: RuntimeError: key") as e:
+        _appraiser(backend, _judges("a", "b"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    assert "hunter2" not in str(e.value)
+
+
+@pytest.mark.parametrize("empty", ["", "  \n\t "])
+def test_empty_replies_are_dropped_with_their_own_reason(empty):
+    backend = PanelBackend({"p/b": empty, "p/c": _score(5)})
+    appraisal = _appraiser(backend, _judges("a", "b", "c"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    assert appraisal.dropped == {"b": EMPTY_REPLY} and set(appraisal.scores) == {"c"}
+    backend = PanelBackend({"p/b": _score(5)}, normalizer=empty)
+    with pytest.raises(AppraisalError, match=EMPTY_REPLY):
+        _appraiser(backend, _judges("a", "b"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+
+
+def test_normalizer_and_judge_calls_are_token_bounded_and_overridable():
+    backend = PanelBackend({"p/b": _score(5)})
+    _appraiser(backend, _judges("a", "b"), ["a"]).appraise(PROPOSAL, INPUTS, 0)
+    assert {r.max_tokens for r in backend.requests} == {None}  # uncapped: reasoning models
+    backend = PanelBackend({"p/b": _score(5)})
+    client = LLMClient(backend, max_retries=0, sleep=lambda s: None)
+    LLMAppraiser(client, _judges("a", "b"), ["a"], max_tokens=77).appraise(PROPOSAL, INPUTS, 0)
+    assert {r.max_tokens for r in backend.requests} == {77}
