@@ -10,11 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 MAX_ITEMS_PER_SIDE = 5
 MAX_TEXT_CHARS = 280
+MAX_BID_ITEMS = 3
 
 
 class Phase(StrEnum):
     TRADE_OFFER = "trade_offer"
     TRADE_RESPONSE = "trade_response"
+    AUCTION_BID = "auction_bid"
 
 
 class ActionError(ValueError):
@@ -57,15 +59,34 @@ class TradeResponseAction(_Action):
     reply: str = Field(default="", max_length=MAX_TEXT_CHARS)
 
 
+class AuctionBidAction(_Action):
+    """Auction phase, one lot: bid 1-3 of your own items, or pass with an empty list.
+
+    The highest-valued bundle wins the lot; the winning bundle is given up. Losing bids
+    keep their items.
+    """
+
+    items: ItemIds = Field(default_factory=list, max_length=MAX_BID_ITEMS)
+
+    @field_validator("items")
+    @classmethod
+    def _no_duplicates(cls, ids: ItemIds) -> ItemIds:
+        if len(set(ids)) != len(ids):
+            raise ValueError("item ids must not repeat")
+        return ids
+
+
 SCHEMAS: dict[Phase, type[_Action]] = {
     Phase.TRADE_OFFER: TradeOfferAction,
     Phase.TRADE_RESPONSE: TradeResponseAction,
+    Phase.AUCTION_BID: AuctionBidAction,
 }
 
 # What a pass / non-answer means in each phase.
 DEFAULTS: dict[Phase, _Action] = {
     Phase.TRADE_OFFER: TradeOfferAction(offer=None),
     Phase.TRADE_RESPONSE: TradeResponseAction(accept=False),
+    Phase.AUCTION_BID: AuctionBidAction(items=[]),
 }
 
 

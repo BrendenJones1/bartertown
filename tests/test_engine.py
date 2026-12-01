@@ -142,7 +142,7 @@ def test_unexecutable_offers_are_rejected_and_logged(make_offer, reason):
     assert state.inventories == [list(inv) for inv in w.inventories]
     assert state.ticker == []
     assert isinstance(state.history[0][0], OfferRecord) and reason in state.history[0][0].reason
-    assert all(o.phase is Phase.TRADE_OFFER for o in s1.seen)  # recipient never asked
+    assert Phase.TRADE_RESPONSE not in {o.phase for o in s1.seen}  # recipient never asked
     assert state.history[1] == []
 
 
