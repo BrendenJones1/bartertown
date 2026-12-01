@@ -227,7 +227,7 @@ def test_leftover_temp_and_unreadable_files_are_not_finished_games(tmp_path):
     counting = Counting()
     summary, lines = _run(config, tmp_path, factory=counting.factory)
     assert sorted(summary.played) == ["1_0", "2_0"] and summary.skipped == ["3_0"]
-    assert any("2_0.json is unreadable" in line for line in lines)
+    assert any("2_0.json is not a readable game file" in line for line in lines)
     assert counting.requests
     replayed = _games(tmp_path / "smoke")
     assert _stable(replayed["1_0"]) == _stable(original["1_0"])
@@ -240,6 +240,18 @@ def test_game_files_from_another_config_are_never_mixed_in(tmp_path):
     with pytest.raises(TournamentError, match="different config"):
         _run(_config(turns=3), tmp_path, factory=counting.factory)
     assert counting.requests == []
+
+
+def test_games_from_seeds_no_longer_in_the_config_are_not_aggregated(tmp_path):
+    _run(_config(seeds=(1, 2)), tmp_path)
+    summary, lines = _run(_config(seeds=(3,)), tmp_path)  # same run_id, seeds changed
+    assert summary.played == ["3_0"]
+    assert any(
+        "warning: ignored 2 game file(s) not in this run's current config: 1_0, 2_0" in line
+        for line in lines
+    )
+    board = (tmp_path / "smoke" / LEADERBOARD_MD).read_text()
+    assert "Games finished: 1 / 1." in board and "| 1 |" in board.split("## Impress")[0]
 
 
 def test_write_json_atomic_leaves_no_temp_file_on_failure(tmp_path):

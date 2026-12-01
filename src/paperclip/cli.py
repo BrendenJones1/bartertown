@@ -138,6 +138,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     except ReportError as e:
         return _err(str(e))
     run_dir = Path(args.run_dir)
+    for warning in board.warnings:
+        print(f"paperclip: warning: {warning}", file=sys.stderr)
     partial = " (partial)" if board.partial else ""
     print(
         f"Wrote {run_dir / LEADERBOARD_MD} and leaderboard.csv from "

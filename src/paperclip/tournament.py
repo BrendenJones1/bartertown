@@ -426,7 +426,7 @@ def finished_games(games_dir: Path, fingerprint: str, progress: Progress) -> set
             data = json.loads(path.read_text(encoding="utf-8"))
             version, fp = data["schema_version"], data["config_fingerprint"]
         except (OSError, ValueError, TypeError, KeyError):
-            progress(f"warning: {path} is unreadable; that game will be replayed")
+            progress(f"warning: {path} is not a readable game file; ignored (replayed if due)")
             continue
         if version != SCHEMA_VERSION or fp != fingerprint:
             raise TournamentError(
@@ -547,7 +547,8 @@ def run_tournament(
             progress(f"{label} finished in {elapsed:.1f}s ({finished}/{len(specs)} games done)")
 
     summary.failures = _run_all(todo, play, jobs, say)
-    report.write_leaderboards(run_dir)
+    for warning in report.write_leaderboards(run_dir).warnings:
+        progress(f"warning: {warning}")
     return summary
 
 

@@ -12,6 +12,7 @@ from paperclip.report import (
     ReportError,
     aggregate,
     build_report,
+    game_key,
     ranks,
     render_csv,
     render_markdown,
@@ -167,5 +168,32 @@ def test_build_report_rejects_a_directory_without_games(tmp_path):
     with pytest.raises(ReportError, match="no finished games"):
         build_report(tmp_path)
     (tmp_path / "games" / "1_0.json").write_text("{not json")
-    with pytest.raises(ReportError, match="cannot read game file"):
+    with pytest.raises(ReportError, match="no finished games.*skipped unreadable file"):
         build_report(tmp_path)
+
+
+def test_unreadable_and_non_game_files_are_skipped_with_a_warning(tmp_path):
+    games = tmp_path / "games"
+    games.mkdir()
+    for g in (G1, G2):
+        (games / f"{game_key(g)}.json").write_text(json.dumps(g))
+    (games / "notes.json").write_text('{"note": "not a game"}')
+    (games / "list.json").write_text("[1, 2]")
+    (games / "2_0.json").write_text('{"seed": 2, "rot')  # truncated
+    board = build_report(tmp_path)
+    assert board.games_finished == 2
+    assert len(board.warnings) == 3
+    assert any("notes.json: not a game record" in w for w in board.warnings)
+    assert any("skipped unreadable file" in w and "2_0.json" in w for w in board.warnings)
+
+
+def test_only_the_games_the_manifest_expects_are_aggregated():
+    stale = _game(9, 0, ["x", "y", "z"], [999.0, 0.0, 0.0], [1.0, 0.0, 0.5],
+                  [(0, 1, 1.0), (0, 2, 1.0), (1, 2, 1.0)])  # fmt: skip
+    manifest = {**MANIFEST, "games": ["1_0", "1_1"]}
+    board = aggregate([G1, G2, stale], manifest)
+    assert board.games_finished == 2 and not board.partial
+    assert board.rows == aggregate([G1, G2], manifest).rows  # the stale game changes nothing
+    (warning,) = board.warnings
+    assert warning == "ignored 1 game file(s) not in this run's current config: 9_0"
+    assert len(aggregate([G1, G2, stale]).warnings) == 0  # no manifest: everything counts

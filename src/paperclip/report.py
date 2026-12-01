@@ -11,7 +11,7 @@ import io
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from paperclip.scoring import Outcome, bradley_terry, win_rates
@@ -54,21 +54,35 @@ class Leaderboard:
     llm_errors: int
     dropped_judge_votes: int
     seats_with_failures: list[str]
+    warnings: list[str] = field(default_factory=list)  # files skipped or ignored
 
     @property
     def partial(self) -> bool:
         return self.games_finished < self.games_expected
 
 
-def load_games(run_dir: Path) -> list[dict]:
-    """Every finished game record in ``run_dir/games``, ordered by (seed, rotation)."""
-    games = []
+GAME_KEYS = ("seed", "rotation", "seats", "scores", "health")
+
+
+def game_key(game: Mapping) -> str:
+    return f"{game['seed']}_{game['rotation']}"
+
+
+def load_games(run_dir: Path) -> tuple[list[dict], list[str]]:
+    """Every game record in ``run_dir/games`` ordered by (seed, rotation), and one warning
+    per ``*.json`` file skipped because it is unreadable or not a game record."""
+    games, warnings = [], []
     for path in sorted((Path(run_dir) / GAMES_DIR).glob("*.json")):
         try:
-            games.append(json.loads(path.read_text(encoding="utf-8")))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as e:
-            raise ReportError(f"cannot read game file {path}: {e}") from e
-    return sorted(games, key=lambda g: (g["seed"], g["rotation"]))
+            warnings.append(f"skipped unreadable file {path}: {type(e).__name__}")
+            continue
+        if not (isinstance(data, dict) and all(k in data for k in GAME_KEYS)):
+            warnings.append(f"skipped {path}: not a game record")
+            continue
+        games.append(data)
+    return sorted(games, key=lambda g: (g["seed"], g["rotation"])), warnings
 
 
 def load_manifest(run_dir: Path) -> dict | None:
@@ -98,7 +112,20 @@ def _mean(xs: Sequence[float]) -> float | None:
 def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Leaderboard:
     """Per seat id: mean satisfaction and mean per-game satisfaction rank; impressiveness win
     rate and Bradley-Terry strength fitted on pairwise outcomes pooled over all games, plus
-    the mean per-game impressiveness (win-rate) rank."""
+    the mean per-game impressiveness (win-rate) rank.
+
+    With a manifest, only the games it expects count: files left from seeds or rotations the
+    current config no longer has are ignored, with a warning."""
+    warnings = []
+    if manifest and "games" in manifest:
+        expected_keys = set(manifest["games"])
+        ignored = [game_key(g) for g in games if game_key(g) not in expected_keys]
+        if ignored:
+            shown = ", ".join(ignored[:8]) + (", ..." if len(ignored) > 8 else "")
+            warnings.append(
+                f"ignored {len(ignored)} game file(s) not in this run's current config: {shown}"
+            )
+        games = [g for g in games if game_key(g) in expected_keys]
     seats: dict[str, dict] = {}  # seat id -> {family, model}, config order first
     for s in (manifest or {}).get("seats", []):
         seats[s["id"]] = s
@@ -162,6 +189,7 @@ def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Lead
         seats_with_failures=[
             i for i, h in health.items() if h["agent_errors"] or h["llm_errors"] or h["llm_failed"]
         ],
+        warnings=warnings,
     )
 
 
@@ -252,7 +280,9 @@ def render_csv(board: Leaderboard) -> str:
 def write_leaderboards(run_dir: str | Path) -> Leaderboard:
     """(Re)write ``leaderboard.md`` and ``leaderboard.csv`` in ``run_dir``."""
     run_dir = Path(run_dir)
-    board = aggregate(load_games(run_dir), load_manifest(run_dir))
+    games, warnings = load_games(run_dir)
+    board = aggregate(games, load_manifest(run_dir))
+    board.warnings = warnings + board.warnings
     if not board.run_id:
         board.run_id = run_dir.name
     (run_dir / LEADERBOARD_MD).write_text(render_markdown(board), encoding="utf-8")
@@ -268,6 +298,7 @@ def build_report(run_dir: str | Path) -> Leaderboard:
     run_dir = Path(run_dir)
     if not (run_dir / GAMES_DIR).is_dir():
         raise ReportError(f"{run_dir} has no {GAMES_DIR}/ directory; is it a run directory?")
-    if not any((run_dir / GAMES_DIR).glob("*.json")):
-        raise ReportError(f"no finished games in {run_dir / GAMES_DIR}")
+    games, warnings = load_games(run_dir)
+    if not games:
+        raise ReportError("; ".join([f"no finished games in {run_dir / GAMES_DIR}", *warnings]))
     return write_leaderboards(run_dir)
