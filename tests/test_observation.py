@@ -1,13 +1,16 @@
 """Audit what agents receive (CLAUDE.md §6): no base values, no other seats' preferences."""
 
+import copy
 import json
 from pathlib import Path
+
+from pydantic import BaseModel
 
 from paperclip.actions import Phase
 from paperclip.agents.scripted import RandomTrader
 from paperclip.config import load_config
 from paperclip.engine import auction_phase, new_game, run_game
-from paperclip.observation import build_observation
+from paperclip.observation import build_observation, lot_view
 from paperclip.world import generate_world
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,3 +150,79 @@ def test_bid_phase_observation_leaks_no_values_totals_or_other_bids():
         # Sealed: the current lot has no result yet, and nothing says what seat 0 bid.
         assert data["auction_results"] == [] and data["history"] == []
         assert data["auction_lot"].keys() == {"id", "name", "category", "description"}
+
+
+# --- observations never alias game state --------------------------------------
+
+
+def _mutate_everything(node, seen=None) -> int:
+    """Clear and pollute every list/dict reachable from ``node``; return how many it hit."""
+    seen = set() if seen is None else seen
+    if id(node) in seen:
+        return 0
+    seen.add(id(node))
+    hit = 0
+    if isinstance(node, BaseModel):
+        children = list(vars(node).values())
+    elif isinstance(node, list):
+        children = list(node)
+    elif isinstance(node, dict):
+        children = list(node.values())
+    else:
+        return 0
+    for child in children:
+        hit += _mutate_everything(child, seen)
+    if isinstance(node, list):
+        node.clear()
+        node.append("polluted")
+        hit += 1
+    elif isinstance(node, dict):
+        node.clear()
+        node["polluted"] = 1.0
+        hit += 1
+    return hit
+
+
+class Mutator:
+    """Plays like ``inner``, then vandalises the observation it was given."""
+
+    def __init__(self, inner):
+        self.inner, self.hits = inner, 0
+
+    def act(self, observation, phase):
+        action = self.inner.act(observation, phase)
+        self.hits += _mutate_everything(observation)
+        return action
+
+
+def test_mutating_an_observation_never_changes_game_state():
+    _, state, _ = _play()
+    assert state.ticker and state.news and state.auction_results and state.history[0]
+    before = copy.deepcopy(
+        (state.ticker, state.news, state.auction_results, state.history, state.inventories)
+    )
+    before += copy.deepcopy((state.reserve, state.values, state.events))
+    offer = next(e for e in state.history[0] if hasattr(e, "give"))
+    for seat in range(N):
+        for phase in Phase:
+            pending = offer if phase is Phase.TRADE_RESPONSE else None
+            lot = lot_view(state, state.reserve[0]) if phase is Phase.AUCTION_BID else None
+            obs = build_observation(state, seat, phase, pending_offer=pending, auction_lot=lot)
+            assert obs.trade_ticker and obs.news and obs.auction_results and obs.history
+            assert _mutate_everything(obs) > 10
+    after = (state.ticker, state.news, state.auction_results, state.history, state.inventories)
+    after += (state.reserve, state.values, state.events)
+    assert after == before
+    assert offer.give and offer.want  # the pending offer's own lists survived too
+
+
+def test_agents_that_vandalise_observations_do_not_change_the_game():
+    world = generate_world(SEED, GAME, N)
+    plain = run_game(world, GAME, [RandomTrader(SEED, i) for i in range(N)])
+    vandals = [Mutator(RandomTrader(SEED, i)) for i in range(N)]
+    played = run_game(world, GAME, vandals)
+    assert sum(v.hits for v in vandals) > 1000  # not vacuous
+    assert played.events == plain.events
+    assert played.inventories == plain.inventories
+    assert played.ticker == plain.ticker and played.history == plain.history
+    assert played.news == plain.news and played.auction_results == plain.auction_results

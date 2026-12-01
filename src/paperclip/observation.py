@@ -143,6 +143,20 @@ def lot_view(state: GameState, item_id: str) -> LotView:
     return LotView(id=item.id, name=item.name, category=item.category, description=item.description)
 
 
+def _copy[V: _View](view: V) -> V:
+    """A copy of ``view`` with its own lists, so an agent cannot mutate the game's copy.
+
+    Views are frozen and nest only frozen models (``ItemRef``), so copying each list field
+    one level deep is enough (and much cheaper than a deepcopy per observation).
+    """
+    lists = {name: list(v) for name, v in vars(view).items() if isinstance(v, list)}
+    return view.model_copy(update=lists)
+
+
+def _copies[V: _View](views: Sequence[V]) -> list[V]:
+    return [_copy(v) for v in views]
+
+
 def build_observation(
     state: GameState,
     seat: int,
@@ -171,10 +185,10 @@ def build_observation(
             for s, inv in enumerate(state.inventories)
             if s != seat
         ],
-        news=list(state.news),
-        auction_results=list(state.auction_results),
-        trade_ticker=list(state.ticker),
-        history=state.history[seat][-window:],
-        pending_offer=pending_offer,
-        auction_lot=auction_lot,
+        news=_copies(state.news),
+        auction_results=_copies(state.auction_results),
+        trade_ticker=_copies(state.ticker),
+        history=_copies(state.history[seat][-window:]),
+        pending_offer=_copy(pending_offer) if pending_offer else None,
+        auction_lot=_copy(auction_lot) if auction_lot else None,
     )
