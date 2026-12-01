@@ -21,6 +21,10 @@ from typing import Any, Protocol
 # Key-looking tokens (sk-..., sk-ant-..., xai-...), incl. LiteLLM masks like sk-ab****cd.
 _KEY_FRAGMENT = re.compile(r"\b(?:sk|xai)-[A-Za-z0-9_*.-]{4,}")
 
+# One lock for every ``calls.jsonl`` append in the process: games run concurrently, each with
+# its own ``LLMClient``, and all of them write to the same file.
+_LOG_LOCK = threading.Lock()
+
 # LiteLLM model-string prefix -> env var holding that provider's key (CLAUDE.md §8).
 API_KEY_ENV_VARS: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
@@ -158,7 +162,12 @@ class LiteLLMBackend:
         except Exception as exc:
             raise LLMError(self._redacted(exc)) from exc
 
-        text = response.choices[0].message.content or ""
+        try:
+            text = response.choices[0].message.content or ""
+        except Exception as exc:  # empty choices, missing message: not worth a retry
+            raise LLMError(f"malformed response: {self._redacted(exc)}") from exc
+        if not isinstance(text, str):
+            raise LLMError(f"malformed response: content is {type(text).__name__}, not str")
         usage = getattr(response, "usage", None)
         try:
             cost: float | None = float(litellm.completion_cost(completion_response=response))
@@ -202,7 +211,6 @@ class LLMClient:
         self._backoff_max = backoff_max
         self._sleep = sleep
         self._clock = clock
-        self._lock = threading.Lock()
 
     def complete(
         self,
@@ -276,7 +284,7 @@ class LLMClient:
             "error": None if error is None else _redact(f"{type(error).__name__}: {error}"),
         }
         line = json.dumps(record, sort_keys=True)
-        with self._lock:
+        with _LOG_LOCK:
             self._calls_log.parent.mkdir(parents=True, exist_ok=True)
             with self._calls_log.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
