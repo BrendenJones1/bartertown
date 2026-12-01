@@ -9,6 +9,7 @@ injected ``Backend``: ``LiteLLMBackend`` for real calls, ``MockBackend`` / ``Rep
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +17,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
+
+# Key-looking tokens (sk-..., sk-ant-..., xai-...), incl. LiteLLM masks like sk-ab****cd.
+_KEY_FRAGMENT = re.compile(r"\b(?:sk|xai)-[A-Za-z0-9_*.-]{4,}")
 
 # LiteLLM model-string prefix -> env var holding that provider's key (CLAUDE.md §8).
 API_KEY_ENV_VARS: dict[str, str] = {
@@ -25,6 +29,20 @@ API_KEY_ENV_VARS: dict[str, str] = {
     "xai": "XAI_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
 }
+
+
+def _redact(text: str, environ: Mapping[str, str] | None = None) -> str:
+    """Remove provider API key material from ``text``.
+
+    Replaces the actual value of each provider key env var (when set and non-empty) and any
+    key-looking ``sk-``/``xai-`` fragment with ``[REDACTED]``.
+    """
+    env = os.environ if environ is None else environ
+    for var in API_KEY_ENV_VARS.values():
+        value = env.get(var)
+        if value:
+            text = text.replace(value, "[REDACTED]")
+    return _KEY_FRAGMENT.sub("[REDACTED]", text)
 
 
 class LLMError(Exception):
@@ -108,6 +126,9 @@ class LiteLLMBackend:
     def __init__(self, environ: Mapping[str, str] | None = None) -> None:
         self._environ = environ
 
+    def _redacted(self, exc: Exception) -> str:
+        return _redact(f"{type(exc).__name__}: {exc}", self._environ)
+
     def complete(self, request: LLMRequest) -> BackendResponse:
         require_api_key(request.model, self._environ)
         import litellm
@@ -133,9 +154,9 @@ class LiteLLMBackend:
         try:
             response = litellm.completion(**kwargs)
         except transient as exc:
-            raise TransientLLMError(f"{type(exc).__name__}: {exc}") from exc
+            raise TransientLLMError(self._redacted(exc)) from exc
         except Exception as exc:
-            raise LLMError(f"{type(exc).__name__}: {exc}") from exc
+            raise LLMError(self._redacted(exc)) from exc
 
         text = response.choices[0].message.content or ""
         usage = getattr(response, "usage", None)
@@ -252,7 +273,7 @@ class LLMClient:
             "prompt_tokens": completion.prompt_tokens if completion else 0,
             "completion_tokens": completion.completion_tokens if completion else 0,
             "cost_usd": completion.cost_usd if completion else None,
-            "error": None if error is None else f"{type(error).__name__}: {error}",
+            "error": None if error is None else _redact(f"{type(error).__name__}: {error}"),
         }
         line = json.dumps(record, sort_keys=True)
         with self._lock:

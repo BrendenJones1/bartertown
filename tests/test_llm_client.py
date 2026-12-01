@@ -12,6 +12,7 @@ from paperclip.llm.client import (
     LLMRequest,
     MissingAPIKeyError,
     TransientLLMError,
+    _redact,
     require_api_key,
 )
 
@@ -224,3 +225,49 @@ def test_502_bad_gateway_is_retried_like_other_transient_errors(monkeypatch, tmp
     out = client.complete("openai/gpt-x", MSGS, temperature=0, role="agent")
     assert out.text == "recovered" and out.attempts == 2 and len(calls) == 2
     assert sleeps == [1.0]
+
+
+def test_redact_removes_key_values_and_masked_fragments():
+    env = {"OPENAI_API_KEY": "sk-realsecret123", "XAI_API_KEY": ""}
+    text = "bad key sk-realsecret123 and sk-ab****cd and xai-token9 (task-1 kept)"
+    out = _redact(text, env)
+    assert "realsecret" not in out and "sk-ab" not in out and "xai-token9" not in out
+    assert out.count("[REDACTED]") == 3
+    assert "task-1" in out
+
+
+def test_litellm_error_message_is_redacted(monkeypatch):
+    mod = _fake_litellm(monkeypatch, None, None)
+
+    def completion(**kw):
+        raise ValueError("invalid key sk-realsecret123 (masked sk-ab****cd)")
+
+    mod.completion = completion
+    backend = LiteLLMBackend(environ={"OPENAI_API_KEY": "sk-realsecret123"})
+    req = LLMRequest("openai/gpt-x", tuple(MSGS), 0.0, "agent")
+    with pytest.raises(LLMError) as info:
+        backend.complete(req)
+    msg = str(info.value)
+    assert "realsecret" not in msg and "sk-ab" not in msg
+    assert msg == "ValueError: invalid key [REDACTED] (masked [REDACTED])"
+
+
+def test_calls_log_error_field_is_redacted(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-realsecret123")
+    backend = ScriptedBackend(
+        LLMError("auth failed for sk-realsecret123"),
+        TransientLLMError("rate limited, key sk-ab****cd"),
+        TransientLLMError("again sk-ab****cd"),
+    )
+    client, _ = _client(backend, tmp_path, max_retries=0)
+    with pytest.raises(LLMError):
+        client.complete("openai/gpt-x", MSGS, temperature=0, role="agent")
+    with pytest.raises(TransientLLMError):
+        client.complete("openai/gpt-x", MSGS, temperature=0, role="agent")
+    raw = (tmp_path / "calls.jsonl").read_text()
+    assert "realsecret" not in raw and "sk-ab" not in raw
+    errors = [rec["error"] for rec in _log(tmp_path)]
+    assert errors == [
+        "LLMError: auth failed for [REDACTED]",
+        "TransientLLMError: rate limited, key [REDACTED]",
+    ]
