@@ -12,7 +12,7 @@ import pytest
 
 from paperclip import tournament
 from paperclip.config import load_config
-from paperclip.llm.client import LLMError
+from paperclip.llm.client import BackendResponse, LLMError
 from paperclip.report import LEADERBOARD_CSV, LEADERBOARD_MD, build_report
 from paperclip.tournament import (
     CALLS_LOG,
@@ -313,3 +313,80 @@ def test_crash_inside_a_game_stops_scheduling_and_keeps_finished_games(tmp_path,
 def test_jobs_must_be_positive(tmp_path):
     with pytest.raises(ValueError, match="jobs"):
         _run(_config(), tmp_path, jobs=0)
+
+
+# --- live model preflight (real runs only) ------------------------------------------
+
+
+class FakeProvider:
+    """Stands in for ``LiteLLMBackend``: mock replies, except that ``dead`` models fail."""
+
+    dead: set[str] = set()
+    requests: list = []
+
+    def __init__(self, environ=None):
+        self._inner = mock_backend_for(GameSpec(0, 0))
+
+    def complete(self, request):
+        FakeProvider.requests.append(request)
+        if request.model in FakeProvider.dead:
+            raise LLMError("NotFoundError: 404 model not found")
+        if request.role == tournament.PREFLIGHT_ROLE:
+            return BackendResponse("")  # empty text still passes
+        return self._inner.complete(request)
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    monkeypatch.setattr(tournament, "LiteLLMBackend", FakeProvider)
+    monkeypatch.setattr(FakeProvider, "dead", set())
+    monkeypatch.setattr(FakeProvider, "requests", [])
+    return FakeProvider
+
+
+def _real_run(config, out):
+    lines: list[str] = []
+    summary = run_tournament(config, out, jobs=2, environ={}, progress=lines.append)
+    return summary, lines
+
+
+@pytest.mark.parametrize(
+    ("dead", "who"), [("mock/agent-3", "seat mock-3"), ("mock/judge-fam-b", "judge family fam-b")]
+)
+def test_a_dead_model_fails_the_preflight_before_any_game(tmp_path, provider, dead, who):
+    provider.dead = {dead}
+    with pytest.raises(TournamentError) as info:
+        _real_run(_config(seeds=(1,), rotate=True), tmp_path)
+    msg = str(info.value)
+    assert "no games were played" in msg and f"{dead} (used by {who})" in msg
+    assert "404 model not found" in msg
+    assert {r.role for r in provider.requests} == {tournament.PREFLIGHT_ROLE}
+    assert len(provider.requests) == 13  # 8 seats + normalizer + 4 judges, once each
+    assert _games(tmp_path / "smoke") == {}
+    log = [json.loads(x) for x in (tmp_path / "smoke" / CALLS_LOG).read_text().splitlines()]
+    assert {c["role"] for c in log} == {"preflight"} and len(log) == 13
+
+
+def test_preflight_pings_each_distinct_model_once_then_the_run_proceeds(tmp_path, provider):
+    config = _config(seeds=(1, 2))
+    summary, lines = _real_run(config, tmp_path)
+    assert summary.ok and sorted(summary.played) == ["1_0", "2_0"]
+    pings = [r for r in provider.requests if r.role == tournament.PREFLIGHT_ROLE]
+    assert provider.requests[: len(pings)] == pings  # before any game call
+    assert sorted(r.model for r in pings) == sorted(tournament.model_users(config))
+    assert all(r.max_tokens is None for r in pings)
+    seat_ping = next(r for r in pings if r.model == "mock/agent-1")
+    assert seat_ping.temperature == config.game.agent_temperature
+    assert any("checking 13 models" in line for line in lines)
+
+    provider.requests = []
+    summary, _ = _real_run(config, tmp_path)  # nothing left to play: no ping, no cost
+    assert summary.skipped == ["1_0", "2_0"] and provider.requests == []
+
+
+def test_model_users_groups_every_use_of_a_shared_model():
+    users = tournament.model_users(load_config(ROOT / "config" / "dev.yaml"))
+    assert list(users) == ["anthropic/claude-haiku-5-5"]
+    (who,) = users.values()
+    assert who[:2] == ["seat h1", "seat h2"] and "normalizer" in who
+    assert "judge family f4" in who and len(who) == 8 + 1 + 4

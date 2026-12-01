@@ -37,6 +37,7 @@ from paperclip.llm.client import (
     LiteLLMBackend,
     LLMClient,
     MissingAPIKeyError,
+    _redact,
     require_api_key,
 )
 from paperclip.llm.mock import MockBackend
@@ -92,6 +93,49 @@ def preflight_keys(config: Config, environ: Mapping[str, str] | None = None) -> 
         raise TournamentError(
             "missing API keys; no games were played. Set these environment variables:\n"
             + "\n".join(lines)
+        )
+
+
+PREFLIGHT_ROLE = "preflight"
+PREFLIGHT_MESSAGES = ({"role": "user", "content": "Reply with the single word: OK"},)
+
+
+def model_users(config: Config) -> dict[str, list[str]]:
+    """Each distinct model string -> who uses it (seat ids, normalizer, judge families)."""
+    users: dict[str, list[str]] = {}
+    for s in config.seats:
+        users.setdefault(s.model, []).append(f"seat {s.id}")
+    users.setdefault(config.judges.normalizer, []).append("normalizer")
+    for j in config.judges.panel:
+        users.setdefault(j.model, []).append(f"judge family {j.family}")
+    return users
+
+
+def preflight_models(config: Config, client: LLMClient, progress: Progress) -> None:
+    """One tiny real call per distinct model before any game, so a wrong model id, a revoked
+    or unfunded key or a retired model costs ~one call per model, not whole games.
+
+    Output is not capped (reasoning models return empty text under small caps); any reply
+    that is not an error passes, even an empty one. The temperature is the one the model is
+    first used with, so a model that rejects it fails here too.
+    """
+    seat_models = {s.model for s in config.seats}
+    failed = []
+    users = model_users(config)
+    progress(f"checking {len(users)} models with one call each")
+    for model, who in users.items():
+        temperature = (
+            config.game.agent_temperature if model in seat_models else config.judges.temperature
+        )
+        try:
+            client.complete(model, PREFLIGHT_MESSAGES, temperature=temperature, role=PREFLIGHT_ROLE)
+        except Exception as e:  # LLMError text is already redacted; redact again to be sure
+            error = _redact(f"{type(e).__name__}: {e}")[:300]
+            failed.append(f"  {model} (used by {', '.join(who)}): {error}")
+    if failed:
+        raise TournamentError(
+            "model check failed; no games were played. These models did not answer:\n"
+            + "\n".join(failed)
         )
 
 
@@ -393,11 +437,13 @@ def run_tournament(
     """Play every unfinished game of the tournament, then rebuild the leaderboards.
 
     ``backend_factory`` gives each game its backend; ``None`` means real providers, after a
-    preflight API-key check (``TournamentError`` if any is missing). Up to ``jobs`` games run
-    at once. After the first failed game no new game starts; the in-flight ones finish.
+    preflight API-key check and, if any game is left to play, one live call per distinct
+    model (``TournamentError`` if either fails). Up to ``jobs`` games run at once. After the
+    first failed game no new game starts; the in-flight ones finish.
     """
     if jobs < 1:
         raise ValueError("jobs must be >= 1")
+    real: Backend | None = None
     if backend_factory is None:
         preflight_keys(config, environ)
         real = LiteLLMBackend(environ)
@@ -428,6 +474,8 @@ def run_tournament(
         f"run {config.tournament.run_id}: {len(specs)} games, {len(summary.skipped)} already "
         f"finished, {len(todo)} to play, {min(jobs, max(len(todo), 1))} at a time"
     )
+    if real is not None and todo:
+        preflight_models(config, LLMClient(real, run_dir / CALLS_LOG), progress)
     lock = threading.Lock()
 
     def say(msg: str) -> None:
