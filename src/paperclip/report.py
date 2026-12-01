@@ -14,12 +14,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from paperclip.highlights import FALLBACK_FLAG_SHARE, fallback_share, render_highlights
 from paperclip.scoring import Outcome, bradley_terry, win_rates
 
 GAMES_DIR = "games"
 MANIFEST = "manifest.json"
 LEADERBOARD_MD = "leaderboard.md"
 LEADERBOARD_CSV = "leaderboard.csv"
+HIGHLIGHTS_MD = "highlights.md"
+RANK_CHART = "leaderboard_ranks.png"
 MOCK_BANNER = "MOCK RUN — not real model results."
 
 
@@ -57,10 +60,19 @@ class Leaderboard:
     seats_with_failures: list[str]
     warnings: list[str] = field(default_factory=list)  # files skipped or ignored
     mock: bool = False  # played on the mock provider, not real models
+    # Per seat id: llm_calls, llm_failed, retries, fallbacks, llm_errors, agent_errors.
+    health: dict[str, dict[str, int]] = field(default_factory=dict)
+    # {"satisfaction" | "impressiveness": {seat id: per-game ranks}}, for the rank chart.
+    rank_samples: dict[str, dict[str, list[float]]] = field(default_factory=dict)
 
     @property
     def partial(self) -> bool:
         return self.games_finished < self.games_expected
+
+    @property
+    def unreliable(self) -> list[str]:
+        """Seat ids whose fallback share is above ``FALLBACK_FLAG_SHARE``, in seat order."""
+        return [i for i, h in self.health.items() if fallback_share(h) > FALLBACK_FLAG_SHARE]
 
 
 GAME_KEYS = ("seed", "rotation", "seats", "scores", "health")
@@ -82,6 +94,9 @@ def load_games(run_dir: Path) -> tuple[list[dict], list[str]]:
             continue
         if not (isinstance(data, dict) and all(k in data for k in GAME_KEYS)):
             warnings.append(f"skipped {path}: not a game record")
+            continue
+        if path.name != f"{game_key(data)}.json":  # e.g. a copy saved under another name
+            warnings.append(f"skipped {path}: file name does not match its seed/rotation")
             continue
         games.append(data)
     return sorted(games, key=lambda g: (g["seed"], g["rotation"])), warnings
@@ -111,6 +126,23 @@ def _mean(xs: Sequence[float]) -> float | None:
     return math.fsum(xs) / len(xs) if xs else None
 
 
+def expected_games(
+    games: Sequence[Mapping], manifest: Mapping | None
+) -> tuple[list[Mapping], list[str]]:
+    """The games a manifest expects (all of them without one), and a warning for any ignored."""
+    if not (manifest and "games" in manifest):
+        return list(games), []
+    expected_keys = set(manifest["games"])
+    ignored = [game_key(g) for g in games if game_key(g) not in expected_keys]
+    warnings = []
+    if ignored:
+        shown = ", ".join(ignored[:8]) + (", ..." if len(ignored) > 8 else "")
+        warnings.append(
+            f"ignored {len(ignored)} game file(s) not in this run's current config: {shown}"
+        )
+    return [g for g in games if game_key(g) in expected_keys], warnings
+
+
 def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Leaderboard:
     """Per seat id: mean satisfaction and mean per-game satisfaction rank; impressiveness win
     rate and Bradley-Terry strength fitted on pairwise outcomes pooled over all games, plus
@@ -118,16 +150,7 @@ def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Lead
 
     With a manifest, only the games it expects count: files left from seeds or rotations the
     current config no longer has are ignored, with a warning."""
-    warnings = []
-    if manifest and "games" in manifest:
-        expected_keys = set(manifest["games"])
-        ignored = [game_key(g) for g in games if game_key(g) not in expected_keys]
-        if ignored:
-            shown = ", ".join(ignored[:8]) + (", ..." if len(ignored) > 8 else "")
-            warnings.append(
-                f"ignored {len(ignored)} game file(s) not in this run's current config: {shown}"
-            )
-        games = [g for g in games if game_key(g) in expected_keys]
+    games, warnings = expected_games(games, manifest)
     seats: dict[str, dict] = {}  # seat id -> {family, model}, config order first
     for s in (manifest or {}).get("seats", []):
         seats[s["id"]] = s
@@ -138,7 +161,10 @@ def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Lead
     sat_rank: dict[str, list[float]] = {i: [] for i in seats}
     imp_rank: dict[str, list[float]] = {i: [] for i in seats}
     health = {
-        i: {"llm_errors": 0, "agent_errors": 0, "fallbacks": 0, "llm_failed": 0} for i in seats
+        i: dict.fromkeys(
+            ("llm_calls", "llm_failed", "retries", "fallbacks", "llm_errors", "agent_errors"), 0
+        )
+        for i in seats
     }
     outcomes: list[Outcome] = []
     dropped = 0
@@ -154,10 +180,8 @@ def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Lead
         outcomes += [Outcome(ids[p["a"]], ids[p["b"]], p["score"]) for p in scores["pairs"]]
         for h in g["health"]["seats"]:
             row = health[h["id"]]
-            row["llm_errors"] += h["llm_errors"]
-            row["agent_errors"] += h["agent_error"]
-            row["fallbacks"] += h["fallbacks"]
-            row["llm_failed"] += h["llm_failed"]
+            for k in row:
+                row[k] += h.get("agent_error" if k == "agent_errors" else k, 0)
         dropped += g["health"]["dropped_judge_votes"]
     played = [i for i in seats if sat[i]]
     rates = win_rates(outcomes, played)
@@ -193,6 +217,8 @@ def aggregate(games: Sequence[Mapping], manifest: Mapping | None = None) -> Lead
             i for i, h in health.items() if h["agent_errors"] or h["llm_errors"] or h["llm_failed"]
         ],
         warnings=warnings,
+        health=health,
+        rank_samples={"satisfaction": sat_rank, "impressiveness": imp_rank},
     )
 
 
@@ -264,8 +290,16 @@ def render_markdown(board: Leaderboard) -> str:
         f"Games finished: {board.games_finished} / {board.games_expected}{status}.  ",
         f"Health: {board.agent_errors} agent errors, {board.llm_errors} LLM errors, "
         f"{board.dropped_judge_votes} dropped judge votes; seats with failures: {failing}.",
-        "",
     ]
+    if board.unreliable:
+        shares = ", ".join(f"{i} {fallback_share(board.health[i]):.0%}" for i in board.unreliable)
+        lines += [
+            "",
+            f"**Unreliable: {shares} of decisions fell back to a pass on invalid JSON "
+            f"(flagged above {FALLBACK_FLAG_SHARE:.0%}); those results reflect formatting "
+            "failures rather than play.**",
+        ]
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -302,7 +336,7 @@ def write_leaderboards(run_dir: str | Path) -> Leaderboard:
 def build_report(run_dir: str | Path) -> Leaderboard:
     """Entry point for ``paperclip report``: everything derived from the game files.
 
-    Currently the two leaderboards; charts and highlights (issue #10) belong here too.
+    Writes the two leaderboards, the rank chart PNG and ``highlights.md``.
     """
     run_dir = Path(run_dir)
     if not (run_dir / GAMES_DIR).is_dir():
@@ -310,4 +344,27 @@ def build_report(run_dir: str | Path) -> Leaderboard:
     games, warnings = load_games(run_dir)
     if not games:
         raise ReportError("; ".join([f"no finished games in {run_dir / GAMES_DIR}", *warnings]))
-    return write_leaderboards(run_dir)
+    board = write_leaderboards(run_dir)
+    write_rank_chart(board, run_dir / RANK_CHART)
+    counted, _ = expected_games(games, load_manifest(run_dir))
+    (run_dir / HIGHLIGHTS_MD).write_text(render_highlights(board, counted), encoding="utf-8")
+    return board
+
+
+def write_rank_chart(board: Leaderboard, path: Path) -> None:
+    """The two-panel mean-rank chart (imports matplotlib only here)."""
+    from paperclip.charts import draw_rank_chart, rank_stats
+
+    families = {r.seat_id: r.family for r in board.rows}
+    panels = [
+        (title, rank_stats(board.rank_samples[key], families))
+        for title, key in (("Satisfaction", "satisfaction"), ("Impressiveness", "impressiveness"))
+    ]
+    draw_rank_chart(
+        panels,
+        path,
+        games_finished=board.games_finished,
+        games_expected=board.games_expected,
+        mock=board.mock,
+        run_id=board.run_id,
+    )

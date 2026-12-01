@@ -1,6 +1,8 @@
 """``paperclip`` CLI via ``main([...])``: no subprocesses, no network, no API keys."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -176,3 +178,38 @@ def test_help_lists_the_three_commands(capsys):
     assert info.value.code == 0
     out = capsys.readouterr().out
     assert all(cmd in out for cmd in ("run", "smoke", "report"))
+
+
+def test_report_on_a_mock_run_writes_chart_and_highlights_deterministically(tmp_path, capsys):
+    args = ["run", "--config", DEV, "--out", str(tmp_path), "--mock", "--jobs", "2"]
+    assert cli.main(args) == 0
+    run_dir = tmp_path / "dev-mock"
+    assert not (run_dir / "highlights.md").exists()  # only `paperclip report` writes these
+    assert cli.main(["report", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "leaderboard_ranks.png and highlights.md" in out
+    names = ("leaderboard.md", "leaderboard.csv", "highlights.md", "leaderboard_ranks.png")
+    first = {n: (run_dir / n).read_bytes() for n in names}
+    png = first["leaderboard_ranks.png"]
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == (1800, 900)
+    text = first["highlights.md"].decode()
+    for heading in (
+        "Biggest trade-ups",
+        "Worst fleecings",
+        "Auction steals",
+        "Most over-hyped crafts",
+    ):
+        assert f"## {heading}" in text
+    assert text.splitlines()[2].startswith("> **MOCK RUN — not real model results.**")
+    assert cli.main(["report", str(run_dir)]) == 0
+    assert {n: (run_dir / n).read_bytes() for n in names} == first  # byte-identical
+
+
+def test_smoke_does_not_import_matplotlib(tmp_path):
+    code = (
+        "import sys; from paperclip import cli; "
+        f"assert cli.main(['smoke', '--out', {str(tmp_path)!r}]) == 0; "
+        "assert 'matplotlib' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True)
