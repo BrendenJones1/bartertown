@@ -48,7 +48,9 @@ def test_full_game_with_mock_llm_agents_trades_and_bids(tmp_path):
     assert state.turn == SHORT.turns
     assert len(state.ticker) >= 5  # real trades executed
     assert sum(r.winner is not None for r in state.auction_results) >= 3
-    assert not [e for e in state.events if e["type"] in ("invalid_action", "invalid_bid")]
+    # The engine turns agent exceptions into passes; none may hide behind a quiet game.
+    bad = ("invalid_action", "invalid_bid", "agent_error")
+    assert not [e for e in state.events if e["type"] in bad]
     assert all(not a.stats["retries"] and not a.stats["llm_errors"] for a in agents)
 
     held = Counter(i for inv in state.inventories for i in inv) + Counter(state.reserve)
