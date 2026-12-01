@@ -33,6 +33,10 @@ class OwnItem(ItemRef):
     description: str
 
 
+class LotView(OwnItem):
+    """The item up for auction: name, category and description, never its value."""
+
+
 class NewsItem(_View):
     turn: int
     headline: str
@@ -84,7 +88,7 @@ class Notice(_View):
 
     kind: Literal["notice"] = "notice"
     turn: int
-    round: int
+    round: int | None = None  # trade round; None outside the trading phase
     text: str
 
 
@@ -111,6 +115,7 @@ class Observation(_View):
     trade_ticker: list[TradeRecord]
     history: list[HistoryEntry]  # own, last ``history_window`` entries
     pending_offer: OfferView | None = None  # set only in the trade_response phase
+    auction_lot: LotView | None = None  # set only in the auction_bid phase
 
 
 def item_ref(state: GameState, item_id: str) -> ItemRef:
@@ -120,6 +125,13 @@ def item_ref(state: GameState, item_id: str) -> ItemRef:
     return ItemRef(id=item.id, name=item.name, category=item.category)
 
 
+def lot_view(state: GameState, item_id: str) -> LotView:
+    item = state.items[item_id]
+    return LotView(
+        id=item.id, name=item.name, category=item.category, description=item.description
+    )
+
+
 def build_observation(
     state: GameState,
     seat: int,
@@ -127,6 +139,7 @@ def build_observation(
     *,
     trade_round: int | None = None,
     pending_offer: OfferView | None = None,
+    auction_lot: LotView | None = None,
 ) -> Observation:
     own = [state.items[i] for i in state.inventories[seat]]
     window = state.game.history_window
@@ -152,4 +165,5 @@ def build_observation(
         trade_ticker=list(state.ticker),
         history=state.history[seat][-window:],
         pending_offer=pending_offer,
+        auction_lot=auction_lot,
     )
